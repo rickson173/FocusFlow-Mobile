@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/ff_timer_root" android:layout_width="match_parent" android:layout_height="46dp"
+    android:orientation="horizontal" android:gravity="center_vertical" android:padding="5dp" android:background="#1B1E29">
+    <TextView android:id="@+id/ff_timer_label" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+        android:gravity="start|center_vertical" android:textSize="12sp" android:textStyle="bold" android:singleLine="true" android:ellipsize="end" android:textColor="#B69AFF" />
+    <Chronometer android:id="@+id/ff_timer_clock" android:layout_width="wrap_content" android:layout_height="match_parent"
+        android:gravity="center" android:fontFamily="monospace" android:textSize="25sp" android:textStyle="bold" android:singleLine="true" android:includeFontPadding="false" android:textColor="#E8EAF2" />
+    <TextView android:id="@+id/ff_timer_fixed" android:layout_width="wrap_content" android:layout_height="match_parent"
+        android:gravity="center" android:fontFamily="monospace" android:textSize="25sp" android:textStyle="bold" android:singleLine="true" android:includeFontPadding="false" android:textColor="#E8EAF2" android:visibility="gone" />
+</LinearLayout>

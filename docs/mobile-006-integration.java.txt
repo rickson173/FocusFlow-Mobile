@@ -1,0 +1,26 @@
+package io.github.dcckaue.focusflow.mobile;
+import io.github.dcckaue.focusflow.core.net.*;
+import io.github.dcckaue.focusflow.core.SyncEvent;
+import java.nio.file.*;import java.net.*;import java.util.*;
+public class Mobile006Integration {
+ static int checks; static void check(boolean ok){checks++;if(!ok)throw new AssertionError("check "+checks);}
+ interface Op {void run()throws Exception;} static void rejects(Op op)throws Exception{checks++;try{op.run();throw new AssertionError("accepted invalid input");}catch(java.io.IOException|IllegalArgumentException expected){}}
+ public static void main(String[] a)throws Exception{
+  Path dir=Files.createTempDirectory("ffmobile006-");UUID pc=UUID.randomUUID(),mobile=UUID.randomUUID();byte[] token=MobilePairing.newToken();
+  var identity=PairingIdentity.open(dir.resolve("identity.p12"),pc);var registry=new PairingRegistry(dir.resolve("registry.properties"),pc);
+  var store=new SyncServer.Store(){public SyncServer.Page pull(long c,int l){throw new AssertionError();}public int stage(List<SyncEvent> e){throw new AssertionError();}};
+  try(var server=new SyncServer(identity.context(),new InetSocketAddress("127.0.0.1",0),pc,store,registry,registry)){
+   var qr=registry.issue("127.0.0.1",server.port(),identity.fingerprint());var t=MobilePairing.Ticket.parse(qr.toUri());check(t.desktop.equals(pc));check(t.port==server.port());check(Arrays.equals(t.pin,identity.fingerprint()));
+   rejects(()->MobilePairing.Ticket.parse(qr.toUri()+"&v=1"));rejects(()->MobilePairing.Ticket.parse(qr.toUri().replace("127.0.0.1","8.8.8.8")));rejects(()->MobilePairing.Ticket.parse(qr.toUri().replace("127.0.0.1","example.org")));rejects(()->MobilePairing.Ticket.parse(qr.toUri().replace("v=1","v=2")));
+   rejects(()->MobilePairing.ping(t.address(),mobile,pc,t.pin,token));
+   byte[] wrong=MobilePairing.newToken();rejects(()->MobilePairing.ping(t.address(),mobile,pc,wrong,token));
+   MobilePairing.pair(t,mobile,token);check(registry.accepts(mobile,token));check(Math.abs(MobilePairing.ping(t.address(),mobile,pc,t.pin,token))<1000);rejects(()->MobilePairing.pair(t,mobile,token));rejects(()->MobilePairing.ping(t.address(),mobile,UUID.randomUUID(),t.pin,token));
+   registry.revoke(mobile);rejects(()->MobilePairing.ping(t.address(),mobile,pc,t.pin,token));
+   var canceled=registry.issue("127.0.0.1",server.port(),identity.fingerprint());registry.cancel();rejects(()->MobilePairing.pair(MobilePairing.Ticket.parse(canceled.toUri()),mobile,token));
+  }
+  System.out.println("Mobile/desktop 082 TLS checks: "+checks);
+  // Test real IPv4 discovery using the Desktop responder on its standard port.
+  Inet4Address local=null;for(var n:Collections.list(NetworkInterface.getNetworkInterfaces()))if(n.isUp()&&!n.isLoopback())for(var ip:Collections.list(n.getInetAddresses()))if(ip instanceof Inet4Address v&&v.isSiteLocalAddress())local=v;
+  if(local!=null){try(var r=new LanDiscovery.Responder(pc,12345,local)){var candidates=MobilePairing.discover(pc);check(candidates.contains(new InetSocketAddress(local,12345)));check(MobilePairing.discover(UUID.randomUUID()).isEmpty());System.out.println("IPv4 discovery passed; total "+checks);}}
+ }
+}
