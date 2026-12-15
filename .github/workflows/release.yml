@@ -30,6 +30,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+      - name: Use runner JDK instead of daemon provisioning
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$JAVA_HOME/bin/java"
+          "$JAVA_HOME/bin/java" -version
+          rm -f gradle/gradle-daemon-jvm.properties
+          bash ./gradlew --version
       - name: Validate version and calculate monotonic versionCode
         id: version
         shell: bash
