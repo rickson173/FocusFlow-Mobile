@@ -55,6 +55,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-DEV"
+        }
         release {
             if (focusflowHasSigning) {
                 signingConfig = signingConfigs.getByName("focusflowRelease")
