@@ -30,13 +30,13 @@ require(focusflowReleaseVersion == null || focusflowHasSigning) { "Public versio
 android {
     namespace = "io.github.rickson173.focusflow.mobile"
     compileSdk {
-        version = release(37)
+        version = release(36)
     }
 
     defaultConfig {
         applicationId = "io.github.rickson173.focusflow.mobile"
         minSdk = 26
-        targetSdk = 37
+        targetSdk = 36
         versionCode = focusflowReleaseCode?.toInt() ?: 2
         versionName = focusflowReleaseVersion ?: "1.0.1"
 

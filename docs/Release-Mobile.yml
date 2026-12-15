@@ -64,16 +64,16 @@ jobs:
           for name in KEYSTORE_B64 FOCUSFLOW_STORE_PASSWORD FOCUSFLOW_KEY_ALIAS FOCUSFLOW_KEY_PASSWORD; do
             [[ -n "${!name}" ]] || { echo "Missing signing configuration: $name"; exit 1; }
           done
-      - name: Install Android SDK platform 37
+      - name: Install Android SDK platform 36
         shell: bash
         run: |
           set -euo pipefail
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [[ ! -x "$sdkmanager" ]]; then sdkmanager=$(command -v sdkmanager); fi
-          if [[ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]]; then
-            "$sdkmanager" --install 'platforms;android-37'
+          if [[ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" ]]; then
+            "$sdkmanager" --install 'platforms;android-36'
           fi
-          test -f "$ANDROID_HOME/platforms/android-37/android.jar" || { echo 'Android SDK 37 not available on this runner'; exit 1; }
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar" || { echo 'Android SDK 36 not available on this runner'; exit 1; }
       - name: Run Gradle unit tests
         shell: bash
         run: |

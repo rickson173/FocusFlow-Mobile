@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -9,6 +10,9 @@
     <application android:allowBackup="false" android:usesCleartextTraffic="false" android:label="@string/ff_app_name"
         android:icon="@drawable/ff_launcher" android:roundIcon="@drawable/ff_launcher"
         android:supportsRtl="true" android:theme="@style/FocusFlowMobileTheme">
+        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.updates" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/ff_update_paths" />
+        </provider>
         <service android:name="io.github.dcckaue.focusflow.mobile.FocusForeground" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-visible Pomodoro countdown and synchronization during active sessions" />
         </service>

@@ -99,6 +99,9 @@ public final class MainActivity extends Activity {
     // Public GitHub releases; checks run only while this activity is visible.
     private static final long RELEASE_INTERVAL_MS=30*60*1000L;
     private boolean releaseVisible,releaseBusy;
+    private AlertDialog downloadDialog;
+    private java.io.File pendingUpdate;
+    private static final int UPDATE_PERMISSION_REQUEST=9431;
     private long lastReleaseCheck=-1;
     private AlertDialog releaseDialog;
     private String updateText(String pt,String en){return "en".equals(prefs.getString("ui.language","pt"))?en:pt;}
@@ -114,8 +117,9 @@ public final class MainActivity extends Activity {
     private void releaseMessage(String text){Toast.makeText(this,text,Toast.LENGTH_LONG).show();}
     private void checkPublicRelease(boolean manual){
         if(!releaseVisible||isFinishing()||isDestroyed())return;
+        if(ApkUpdates.isDev(this)){if(manual)releaseMessage(updateText("Ambiente DEV: atualização pelo BAT.","DEV environment: updates via BAT."));return;}
         if(!manual&&(prefs.getString("ui.language","").isEmpty()||activeFocus!=null||directOfferDialog!=null||directCodeDialog!=null||localMaintenance||SNAPSHOT_BUSY.get()))return;
-        if(releaseBusy||releaseDialog!=null){if(manual)releaseMessage(updateText("Verificação já em andamento.","Update check already running."));return;}
+        if(releaseBusy||releaseDialog!=null||downloadDialog!=null||pendingUpdate!=null){if(manual)releaseMessage(updateText("Verificação já em andamento.","Update check already running."));return;}
         long now=android.os.SystemClock.elapsedRealtime();
         if(!manual&&lastReleaseCheck>=0&&now-lastReleaseCheck<RELEASE_INTERVAL_MS)return;
         lastReleaseCheck=now;releaseBusy=true;
@@ -148,14 +152,54 @@ public final class MainActivity extends Activity {
         String message=updateText("Versão instalada: ","Installed version: ")+installed+"\n"+
                 updateText("Nova versão: ","New version: ")+result.version+"\n\n"+
                 (result.notes.trim().isEmpty()?updateText("Atualização oficial do FocusFlow.","Official FocusFlow update."):result.notes)+"\n\n"+
-                updateText("O navegador baixará o APK oficial do GitHub. Abra o APK e confirme a atualização no Android; não desinstale o aplicativo atual.","Your browser will download the official GitHub APK. Open it and confirm the Android update; do not uninstall the current app.");
+                updateText("O FocusFlow baixará e verificará o APK oficial. Confirme a instalação no Android; não desinstale o aplicativo atual.","FocusFlow will download and verify the official APK. Confirm installation in Android; do not uninstall the current app.");
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(updateText("Nova atualização disponível!","New update available!"))
                 .setMessage(message).setPositiveButton(updateText("Baixar atualização","Download update"),(d,w)->{
-                    try{startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(result.download)));}
-                    catch(Exception ex){releaseMessage(updateText("Não foi possível abrir o navegador.","Could not open the browser."));}
+                    downloadPublicRelease(result);
                 }).setNegativeButton(updateText("Lembrar mais tarde","Remind me later"),null).create();
         releaseDialog=dialog;dialog.setOnDismissListener(d->{if(releaseDialog==dialog)releaseDialog=null;});dialog.show();
     }
+
+    private void downloadPublicRelease(ReleaseSupport.Result result){
+        if(releaseBusy||downloadDialog!=null)return;
+        releaseBusy=true;
+        java.util.concurrent.atomic.AtomicBoolean cancelled=new java.util.concurrent.atomic.AtomicBoolean(false);
+        LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(24),dp(12),dp(24),dp(12));
+        TextView label=new TextView(this);label.setText(updateText("Preparando download...","Preparing download..."));panel.addView(label);
+        android.widget.ProgressBar bar=new android.widget.ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);bar.setMax(100);bar.setIndeterminate(true);panel.addView(bar,new LinearLayout.LayoutParams(-1,dp(24)));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(updateText("Atualizando FocusFlow","Updating FocusFlow")).setView(panel).setNegativeButton(updateText("Cancelar","Cancel"),(d,w)->cancelled.set(true)).create();
+        dialog.setOnCancelListener(d->cancelled.set(true));downloadDialog=dialog;dialog.show();
+        new Thread(()->{
+            java.io.File file=null;Exception failure=null;
+            try{file=ApkUpdates.download(getApplicationContext(),result,cancelled,(count,total,speed)->runOnUiThread(()->{
+                if(downloadDialog!=dialog||isDestroyed())return;
+                bar.setIndeterminate(total<=0);if(total>0)bar.setProgress((int)Math.min(100,count*100/total));
+                label.setText(String.format(Locale.getDefault(),"%.1f MB / %s · %.1f MB/s",count/1048576.0,total>0?String.format(Locale.getDefault(),"%.1f MB",total/1048576.0):"?",speed/1048576.0));
+            }));}catch(Exception ex){failure=ex;}
+            java.io.File ready=file;Exception error=failure;
+            runOnUiThread(()->{
+                releaseBusy=false;if(downloadDialog==dialog){downloadDialog=null;dialog.dismiss();}
+                if(cancelled.get()||isFinishing()||isDestroyed()||!releaseVisible){if(ready!=null)ready.delete();return;}
+                if(error!=null){new AlertDialog.Builder(this).setTitle(updateText("Não foi possível atualizar","Update failed")).setMessage(error.getMessage()).setPositiveButton("OK",null).show();return;}
+                pendingUpdate=ready;requestApkInstall();
+            });
+        },"focusflow-apk-download").start();
+    }
+    private void requestApkInstall(){
+        if(pendingUpdate==null)return;
+        if(!getPackageManager().canRequestPackageInstalls()){
+            new AlertDialog.Builder(this).setTitle(updateText("Permitir atualização","Allow update"))
+                .setMessage(updateText("Autorize a instalação de aplicativos por esta fonte nas configurações do Android. Depois volte ao FocusFlow.","Allow installs from this source in Android settings, then return to FocusFlow."))
+                .setNegativeButton(updateText("Cancelar","Cancel"),(d,w)->clearPendingUpdate())
+                .setOnCancelListener(d->clearPendingUpdate())
+                .setPositiveButton(updateText("Abrir configurações","Open settings"),(d,w)->{
+                    try{startActivityForResult(new android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+getPackageName())),UPDATE_PERMISSION_REQUEST);}catch(Exception ex){clearPendingUpdate();releaseMessage(ex.getMessage());}
+                }).show();return;
+        }
+        try{ApkUpdates.openInstaller(this,pendingUpdate);pendingUpdate=null;}
+        catch(Exception ex){clearPendingUpdate();releaseMessage(ex.getMessage());}
+    }
+    private void clearPendingUpdate(){if(pendingUpdate!=null)pendingUpdate.delete();pendingUpdate=null;}
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -213,7 +257,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume(){super.onResume();if(SNAPSHOT_BUSY.get())showSnapshotProgress();else closeSnapshotProgress();if(root!=null){readPairing();refreshKeepScroll();if(PAIR_BUSY.get()){timerHandler.removeCallbacks(pairingPoll);timerHandler.postDelayed(pairingPoll,500);}}timerHandler.removeCallbacks(timerTick);timerHandler.post(timerTick);syncVisible=true;if(prefs.getBoolean("auto_sync",false)){startNearby();if(page==MobilePage.SYNC)refreshKeepScroll();}FocusForeground.visible=true;updateOutsideTimer();timerHandler.removeCallbacks(syncTick);timerHandler.post(syncTick);resumeReleaseChecks();}
     @Override protected void onPause(){pauseReleaseChecks();if(activeFocus==null)MobileSyncJob.disconnect();stopNearby();syncVisible=false;if(directOfferDialog!=null)directOfferDialog.dismiss();if(directCodeDialog!=null)directCodeDialog.cancel();FocusForeground.visible=false;timerHandler.removeCallbacks(syncTick);timerHandler.removeCallbacks(pairingPoll);timerHandler.removeCallbacks(timerTick);super.onPause();}
-    @Override protected void onDestroy(){pauseReleaseChecks();stopNearby();syncVisible=false;timerHandler.removeCallbacks(syncTick);timerHandler.removeCallbacks(pairingPoll);timerHandler.removeCallbacks(timerTick);if(database!=null)database.close();closeSnapshotProgress();super.onDestroy();}
+    @Override protected void onDestroy(){pauseReleaseChecks();if(downloadDialog!=null){downloadDialog.dismiss();downloadDialog=null;}clearPendingUpdate();stopNearby();syncVisible=false;timerHandler.removeCallbacks(syncTick);timerHandler.removeCallbacks(pairingPoll);timerHandler.removeCallbacks(timerTick);if(database!=null)database.close();closeSnapshotProgress();super.onDestroy();}
     @Override protected void onSaveInstanceState(Bundle out){out.putString("page",page.name());out.putInt("scroll",scroll.getScrollY());super.onSaveInstanceState(out);}
     @Override public void onBackPressed(){if(page==MobilePage.SYNC)go(MobilePage.SETTINGS);else if(page!=MobilePage.DASHBOARD)go(MobilePage.DASHBOARD);else super.onBackPressed();}
     private void go(MobilePage next){if(page==next)return;content.animate().cancel();page=next;if(next==MobilePage.SYNC){addingDevice=false;showConflicts=false;}render();scroll.scrollTo(0,0);if(pixelMotion()&&android.animation.ValueAnimator.areAnimatorsEnabled()){content.setAlpha(0.78f);content.animate().alpha(1f).setDuration(160).start();}else content.setAlpha(1f);}
@@ -441,7 +485,7 @@ public final class MainActivity extends Activity {
     private void askTimerPermission(){if(Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED&&!prefs.getBoolean("timer_permission_asked",false)){prefs.edit().putBoolean("timer_permission_asked",true).apply();requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},410);}}
     private void updateOutsideTimer(){if(localMaintenance||!syncVisible||!storageOk)return;if(activeFocus!=null){FocusForeground.ensure(this);askTimerPermission();}else if(FocusForeground.started)stopService(new android.content.Intent(this,FocusForeground.class));}
     private void outsideTimerSettings(){infoCard(tr("Temporizador fora do app"),"Abra a notificação para ver o relógio grande. Ative a janela flutuante para acompanhar a contagem sobre outros aplicativos; arraste para mover ou toque para abrir o FocusFlow.",resourceId("drawable","ff_focus"),"Configurar temporizador flutuante",()->{prefs.edit().putBoolean("timer_overlay",true).apply();if(!android.provider.Settings.canDrawOverlays(this))startActivity(new android.content.Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,android.net.Uri.parse("package:"+getPackageName())));else Toast.makeText(this,"Temporizador flutuante habilitado.",Toast.LENGTH_SHORT).show();});LinearLayout c=card();c.addView(action(tr("Permitir notificações do temporizador"),false,()->{if(Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},410);else startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName()));}));spacer(c,8);c.addView(action(tr("Desativar janela flutuante"),false,()->{prefs.edit().putBoolean("timer_overlay",false).apply();Toast.makeText(this,"Janela flutuante desativada.",Toast.LENGTH_SHORT).show();}));addCard(c);}
-    private void settings(){heading(tr("Configurações"),tr("Personalize seu FocusFlow."));LinearLayout language=card();language.addView(text(tr("Idioma"),18,palette.text,true));spacer(language,8);LinearLayout langs=new LinearLayout(this);boolean english="en".equals(prefs.getString("ui.language","pt"));choice(langs,"Português (Brasil)",!english,()->{prefs.edit().putString("ui.language","pt").apply();render();});choice(langs,"English (US)",english,()->{prefs.edit().putString("ui.language","en").apply();render();});language.addView(langs);addCard(language);LinearLayout appearance=card();appearance.addView(text(tr("Aparência"),18,palette.text,true));spacer(appearance,5);appearance.addView(text(tr("Modo de exibição"),13,palette.muted,false));spacer(appearance,10);LinearLayout modes=new LinearLayout(this);choice(modes,tr("Escuro"),!light,()->changeAppearance(element,false));choice(modes,tr("Claro"),light,()->changeAppearance(element,true));appearance.addView(modes);spacer(appearance,16);appearance.addView(text(tr("Temas elementais"),15,palette.text,true));spacer(appearance,10);MobilePalette.Element[] es=MobilePalette.Element.values();for(int i=0;i<es.length;i+=2){LinearLayout r=new LinearLayout(this);for(int j=i;j<i+2;j++){final MobilePalette.Element e=es[j];choice(r,e.title,element==e,()->changeAppearance(e,light));}appearance.addView(r);if(i==0)spacer(appearance,8);}spacer(appearance,10);appearance.addView(text(tr("As cores e os desenhos acompanham o tema selecionado."),12,palette.muted,false));addCard(appearance);pixelSettings();outsideTimerSettings();backupSettings();resetSettings();infoCard(tr("Dispositivos e sincronização"),tr("Opcional: conecte um computador pela rede local."),resourceId("drawable","ff_phone"),"Abrir central",()->go(MobilePage.SYNC));infoCard(updateText("Atualizações","Updates"),updateText("Versão instalada: ","Installed version: ")+GitHubUpdates.version(this)+"\n"+updateText("Releases oficiais do GitHub. Verificação automática a cada 30 minutos.","Official GitHub releases. Automatic checks every 30 minutes."),resourceId("drawable","ff_focus"),updateText("Verificar atualizações","Check for updates"),()->checkPublicRelease(true));infoCard(tr("Sobre"),"FocusFlow Mobile • "+GitHubUpdates.version(this)+" • Build 037\nSincronização local por arquivo e eventos.",resourceId("drawable","ff_focus"),null,null);}
+    private void settings(){heading(tr("Configurações"),tr("Personalize seu FocusFlow."));LinearLayout language=card();language.addView(text(tr("Idioma"),18,palette.text,true));spacer(language,8);LinearLayout langs=new LinearLayout(this);boolean english="en".equals(prefs.getString("ui.language","pt"));choice(langs,"Português (Brasil)",!english,()->{prefs.edit().putString("ui.language","pt").apply();render();});choice(langs,"English (US)",english,()->{prefs.edit().putString("ui.language","en").apply();render();});language.addView(langs);addCard(language);LinearLayout appearance=card();appearance.addView(text(tr("Aparência"),18,palette.text,true));spacer(appearance,5);appearance.addView(text(tr("Modo de exibição"),13,palette.muted,false));spacer(appearance,10);LinearLayout modes=new LinearLayout(this);choice(modes,tr("Escuro"),!light,()->changeAppearance(element,false));choice(modes,tr("Claro"),light,()->changeAppearance(element,true));appearance.addView(modes);spacer(appearance,16);appearance.addView(text(tr("Temas elementais"),15,palette.text,true));spacer(appearance,10);MobilePalette.Element[] es=MobilePalette.Element.values();for(int i=0;i<es.length;i+=2){LinearLayout r=new LinearLayout(this);for(int j=i;j<i+2;j++){final MobilePalette.Element e=es[j];choice(r,e.title,element==e,()->changeAppearance(e,light));}appearance.addView(r);if(i==0)spacer(appearance,8);}spacer(appearance,10);appearance.addView(text(tr("As cores e os desenhos acompanham o tema selecionado."),12,palette.muted,false));addCard(appearance);pixelSettings();outsideTimerSettings();backupSettings();resetSettings();infoCard(tr("Dispositivos e sincronização"),tr("Opcional: conecte um computador pela rede local."),resourceId("drawable","ff_phone"),"Abrir central",()->go(MobilePage.SYNC));infoCard(updateText("Atualizações","Updates"),updateText("Versão instalada: ","Installed version: ")+GitHubUpdates.version(this)+"\n"+(ApkUpdates.isDev(this)?updateText("Ambiente DEV: atualizações pelo BAT.","DEV environment: updates via BAT."):updateText("Releases oficiais do GitHub. Verificação automática a cada 30 minutos.","Official GitHub releases. Automatic checks every 30 minutes.")),resourceId("drawable","ff_focus"),updateText("Verificar atualizações","Check for updates"),()->checkPublicRelease(true));infoCard(tr("Sobre"),"FocusFlow Mobile • "+GitHubUpdates.version(this)+(ApkUpdates.isDev(this)?" DEV • Build 039":"")+"\nSincronização local por arquivo e eventos.",resourceId("drawable","ff_focus"),null,null);}
     private static final int QR_REQUEST=606, LAN_REQUEST=607;
     private static final String LAN_PERMISSION="android.permission.ACCESS_LOCAL_NETWORK";
     private void resetSettings(){
@@ -750,7 +794,7 @@ public final class MainActivity extends Activity {
         android.app.ProgressDialog progress=new android.app.ProgressDialog(this);progress.setMessage("Gerando Dump…");progress.setCancelable(false);progress.show();
         final android.content.Context app=getApplicationContext();PAIR_WORK.execute(()->{String error=null;try(MobileDatabase db=new MobileDatabase(app)){MobileDump.save(app,destination,name,db.dumpRecords());}catch(Exception ex){error=ex.getMessage()==null?ex.getClass().getSimpleName():ex.getMessage();}final String issue=error;runOnUiThread(()->{if(isFinishing()||isDestroyed())return;progress.dismiss();new AlertDialog.Builder(this).setTitle(issue==null?"Dump gerado!":"Falha ao gerar Dump").setMessage(issue==null?(destination==null?"Arquivo salvo em Downloads:\n"+name:"Arquivo salvo no local escolhido."):issue).setPositiveButton("OK",null).show();});});
     }
-    @Override protected void onActivityResult(int request,int result,android.content.Intent data){super.onActivityResult(request,result,data);if(request==QR_REQUEST&&result==RESULT_OK&&data!=null)acceptQr(data.getStringExtra("SCAN_RESULT"));else if(request==DUMP_REQUEST&&result==RESULT_OK&&data!=null&&data.getData()!=null)writeDump(data.getData(),MobileDump.fileName());else if(request==RESTORE_DUMP_REQUEST&&result==RESULT_OK&&data!=null&&data.getData()!=null)confirmRestoreDump(data.getData());}
+    @Override protected void onActivityResult(int request,int result,android.content.Intent data){super.onActivityResult(request,result,data);if(request==UPDATE_PERMISSION_REQUEST){if(pendingUpdate!=null&&getPackageManager().canRequestPackageInstalls())requestApkInstall();else clearPendingUpdate();return;}if(request==QR_REQUEST&&result==RESULT_OK&&data!=null)acceptQr(data.getStringExtra("SCAN_RESULT"));else if(request==DUMP_REQUEST&&result==RESULT_OK&&data!=null&&data.getData()!=null)writeDump(data.getData(),MobileDump.fileName());else if(request==RESTORE_DUMP_REQUEST&&result==RESULT_OK&&data!=null&&data.getData()!=null)confirmRestoreDump(data.getData());}
     private void manualPairing(){EditText input=new EditText(this);input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS|InputType.TYPE_TEXT_VARIATION_PASSWORD);input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(512)});input.setHint("focusflow://pair?…");AlertDialog d=new AlertDialog.Builder(this).setTitle(tr("Código de pareamento")).setMessage("Cole o conteúdo do QR gerado no seu PC. Não compartilhe esse convite.").setView(input).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Conectar"),(dialog,w)->{String code=input.getText().toString().trim();input.setText("");acceptQr(code);}).create();d.show();if(d.getWindow()!=null)d.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);}
     private void acceptQr(String raw){if(!storageOk||PAIR_BUSY.get())return;try{authorizeTicket(MobilePairing.Ticket.parse(raw));}catch(RuntimeException e){Toast.makeText(this,"QR inválido ou incompatível com o FocusFlow.",Toast.LENGTH_LONG).show();}}
     private void authorizeTicket(MobilePairing.Ticket t){if(!MobilePairing.ipv4(t.host).isSiteLocalAddress()||t.desktop.toString().equals(deviceId))throw new IllegalArgumentException();new AlertDialog.Builder(this).setTitle("Conectar e sincronizar?").setMessage("Autorize somente o seu computador. As alterações e o histórico local serão trocados com ele pela rede privada.").setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Conectar"),(d,w)->withLan(()->runPairing(t))).show();}
