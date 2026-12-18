@@ -60,6 +60,34 @@ final class MobileDatabase extends SQLiteOpenHelper {
             db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
+    /**
+     * Read the newest successful non-rest focus finish, including when the app was in
+     * the background or the finish was received from the Desktop. The session head
+     * must match the full interval history; a cancellation or a rest never qualifies.
+     */
+    private MobileTaskCompletion.Offer focusTaskOfferInside(SQLiteDatabase db){
+        try(Cursor c=db.rawQuery("SELECT before_json,occurred_at FROM sync_events WHERE entity_type='FOCUS' AND action='FINISH' AND before_json IS NOT NULL ORDER BY sequence DESC",null)){
+            while(c.moveToNext()){
+                MobileFocus f=MobileFocus.from(MobileData.decode(c.getString(0)));
+                if(f.rest())continue;
+                if(f.task.isEmpty())return null;
+                return MobileTaskCompletion.verify(f,Instant.parse(c.getString(1)),head(db,MobileData.SESSION,f.interval),head(db,MobileData.TASK,f.task));
+            }
+        }
+        return null;
+    }
+    MobileTaskCompletion.Offer focusTaskOffer(){return focusTaskOfferInside(getReadableDatabase());}
+    /** Revalidate proof and current head atomically; only a regular TASK update is synced. */
+    boolean completeFocusTask(String sessionId,String taskId){
+        SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
+        try{
+            MobileTaskCompletion.Offer offer=focusTaskOfferInside(db);
+            if(offer==null||!offer.matches(sessionId,taskId)){db.setTransactionSuccessful();return false;}
+            MobileData.Entity task=head(db,MobileData.TASK,taskId);
+            writeInside(db,MobileData.TASK,taskId,task.version,MobileTaskCompletion.confirmedFields(offer,task),Instant.now(),null,null);
+            db.setTransactionSuccessful();return true;
+        }finally{db.endTransaction();}
+    }
     private static void checkVersion(MobileData.Entity old,long expected){if((old==null?0:old.version)!=expected)throw new IllegalStateException("Registro alterado. Atualize e tente novamente.");}
     private MobileData.Entity writeInside(SQLiteDatabase db,String type,String id,long expectedVersion,Map<String,String> fields,Instant now,String action,String batch){
         if(pendingReset(db)!=null)throw new IllegalStateException("Atualize a cópia do computador antes de alterar os dados.");

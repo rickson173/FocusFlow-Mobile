@@ -10,7 +10,13 @@ import java.util.Map;
 final class GitHubUpdates {
     static final String REPO="rickson173/FocusFlow-Mobile";
     static String version(Context context){
-        try{return ReleaseSupport.normalized(context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionName);}
+        try{
+            String version=context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionName;
+            // The public checker is disabled for debuggable builds; still display their real installed version.
+            if(ApkUpdates.isDev(context)&&version!=null&&version.endsWith("-DEV"))
+                return ReleaseSupport.normalized(version.substring(0,version.length()-4))+"-DEV";
+            return ReleaseSupport.normalized(version);
+        }
         catch(Exception e){return "unknown";}
     }
     static ReleaseSupport.Result check(String installed) throws Exception {

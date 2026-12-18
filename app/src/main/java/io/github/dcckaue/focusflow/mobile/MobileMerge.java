@@ -3,7 +3,7 @@ import java.util.*;
 /** Rebase visible mobile records on the authoritative desktop snapshot. */
 final class MobileMerge {
     static final int NORMAL=0, MERGE=1, REPLACE=2, EMPTY=3;
-    static boolean record(String type){return Set.of("GOAL","TASK","SESSION").contains(type);}
+    static boolean record(String type){return "GOAL".equals(type)||"TASK".equals(type)||"SESSION".equals(type);}
     static List<MobileData.Entity> additions(List<MobileData.Entity> local,List<MobileSyncWire.Event> remote){
         Map<String,MobileSyncWire.Event> heads=new HashMap<>();
         for(var e:remote)if(record(e.type))heads.put(e.type+":"+e.entity,e);

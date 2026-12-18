@@ -1,0 +1,7 @@
+# Mobile BUILD 053 - interactive planning calendar
+
+Requires mobile BUILD 052. The collapsible calendar is above the task filters. Shows six weeks, localized weekday/month headings, pending task counts, up to two category icons per cell, overdue coloring, completion-only markers and a current-day/selected-day indicator. Navigate months with arrows or tap the month to jump to a date, select the same date again to clear, or use Today/All days. Calendar visibility is remembered; collapsing clears its date filter, like desktop. Date selection, task filters and month survive Activity state restoration.
+
+The selected day shows totals for all tasks scheduled on that day, while the task cards below respect existing status, query, category and priority filters. New-task actions prefill the selected date. Calendar navigation updates the local views without reloading the database. In the day agenda, eligible unfinished tasks have an Open focus action that preselects their goal/task in the existing focus confirmation dialog. Archived or missing linked goals and active sessions do not offer that shortcut.
+
+No changes to storage schema, synchronization, public version or signing. Validation: 15,482 calendar checks (including 2000–2040 date-grid coverage), 17 goal details, 13,173 history, 294 previous planning/model/catalog checks and category icon tests passed. Java 11 syntax parsed. Android Gradle compilation and actual device layout (especially narrow screens and font scaling), keyboard and focus interaction still require validation. Next: Dashboard.

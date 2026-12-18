@@ -20,6 +20,12 @@ public final class MobilePlanningSelfTest {
         check(MobilePlanning.tasks(rows,"",0,"Estudo","ALTA",null,today).equals(Collections.singletonList(a)));
         check(MobilePlanning.tasks(rows,"",0,"","",today,today).size()==2);
         check(MobilePlanning.tasks(rows,"",0,"","ALTA",today,today).isEmpty());
+        check(Arrays.equals(MobilePlanning.statusCounts(rows,today),new int[]{3,2,1,1}));
+        check(Arrays.equals(MobilePlanning.statusCounts(MobilePlanning.tasks(rows,"",0,"","",today,today),today),new int[]{2,1,1,0}));
+        check(Arrays.equals(MobilePlanning.statusCounts(MobilePlanning.tasks(rows,"revisao",0,"Estudo","ALTA",null,today),today),new int[]{1,1,0,1}));
+        check(Arrays.equals(MobilePlanning.statusCounts(Collections.emptyList(),today),new int[]{0,0,0,0}));
+        check(MobilePlanning.matchesStatus(a,1,today)&&MobilePlanning.matchesStatus(a,3,today));
+        check(!MobilePlanning.matchesStatus(c,3,today)&&!MobilePlanning.matchesStatus(b,3,today));
         check(MobilePlanning.dueCounts(rows,YearMonth.from(today)).get(today)==2);
         check(MobilePlanning.dueCounts(rows,YearMonth.from(today).plusMonths(1)).isEmpty());
         check(MobilePlanning.linked(rows,g.id));check(!MobilePlanning.linked(rows,UUID.randomUUID().toString()));

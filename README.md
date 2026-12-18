@@ -18,7 +18,6 @@ FocusFlow Mobile é um aplicativo gratuito e open source de produtividade para A
 - Histórico de sessões de foco.
 - Temas personalizados e animações.
 - Mascote virtual interativo.
-- Cronômetro flutuante.
 - Notificações de foco.
 - Backup local e restauração de Dump.
 - Funcionamento completamente offline.
@@ -37,7 +36,7 @@ A sincronização com a versão Desktop é opcional.
 
 ## Privacidade
 
-Seus dados permanecem nos seus dispositivos. Não é necessário criar uma conta, contratar uma assinatura ou utilizar servidores externos.
+Seus dados de produtividade permanecem nos seus dispositivos. Não é necessário criar uma conta ou contratar uma assinatura. A sincronização opcional usa a rede local; o aplicativo consulta o GitHub para verificar atualizações oficiais. Os backups ZIP locais não são criptografados e devem ser guardados em local privado.
 
 ## Tecnologias
 
@@ -57,6 +56,21 @@ Para gerar um APK de desenvolvimento no Windows:
 ```powershell
 .\gradlew.bat assembleDebug
 ```
+
+## Testes e preparação de release
+
+Android 8.0 ou superior (API 26). O projeto atual usa SDK 36. A compilação DEV é separada da instalação pública, com identificador e assinatura próprios.
+
+Execute os testes Java independentes na raiz do repositório usando um JDK completo:
+
+```powershell
+java docs/FocusFlowSelfTests.java
+.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
+```
+
+O primeiro comando executa as regressões com asserções ativas, sem SDK Android; o segundo valida a integração com o Gradle. A publicação requer verificação adicional em um dispositivo Android e teste de sincronização com o Desktop.
+
+Consulte o [checklist de release](docs/Mobile-062.md) antes de criar uma tag pública, considerando a [remoção do temporizador flutuante no build 063](docs/Mobile-063.md).
 
 ## Downloads
 

@@ -1,0 +1,12 @@
+# Mobile BUILD 060 — Devices and synchronization center
+
+Requires BUILD 059. The header status shortcut and Settings > Sync continue to open the native device center. The screen now separates:
+
+- Connection: no linked PC, pairing, paused, local-network permission blocked, credential/storage problems, waiting for connection, or recent complete communication. The last complete exchange is shown as elapsed time from the current connection status record (not persisted across restarts or connection resets).
+- Computer: pairing authorization is distinct from network health. Automatic sync, sync now/resume, the initial data choice and the existing full-snapshot/forget actions are available without changing their authorization flows. Discovery, QR and manual invitation remain available with automatic sync enabled. Invalid credentials can be removed through the existing confirmed forget flow.
+- Data: initial choice, snapshot transfer/replacement, conflicts, upload/acknowledgement pending, divergent records or verified data are distinct. The screen only displays verified sync after a recent healthy exchange with verification=1, no known pending local writes, no replacement and no conflicts. A conflict count and replacement review action use the existing DB and confirmation. General reset remains in Settings > Data and backup.
+- Technical details remain expandable. New interface text is bilingual; existing technical logs and legacy pairing/conflict dialogs retain their previous translations. Discovery/conflict/detail expansion survives Activity recreation; Back closes expanded discovery or conflicts before returning to Settings.
+
+The projection is read-only and refreshes on render and approximately once per second while visible, including during connection failures. No sync protocol, database schema, authorization mechanism, release version or signing changes. DEV markers: 060.
+
+Validation: Java 11 syntax parse for updated sources; 814 new portable status checks, including exhaustive verification guards; 20 other Java self-test classes passed using the recovered build's sources and category art. TemporalPreviewTest fails at check 10 in both 059 and 060 (pre-existing; not changed here). ZIP integrity checked. Full Android SDK/Gradle build, actual pairing, connection loss/recovery, snapshot, conflict actions, screen rotation, translations and device layout must be verified on Android/PC.

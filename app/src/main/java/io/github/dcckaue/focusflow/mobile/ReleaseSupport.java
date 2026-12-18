@@ -61,6 +61,7 @@ final class ReleaseSupport {
         if(body.length()>1500)body=body.substring(0,1500)+"…";
         String checksum=assets.get("SHA256SUMS.txt");
         if(!trustedAsset(checksum,repo,tag,"SHA256SUMS.txt"))checksum=null;
+        if(mobile&&checksum==null)return new Result(Status.NO_ASSET,version,"",null);
         return new Result(Status.AVAILABLE,version,body,url,checksum);
     }
     /** Returns null for no accessible public release; throws for network/rate-limit errors. */

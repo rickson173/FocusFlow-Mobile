@@ -63,6 +63,10 @@ final class MobileSyncWire {
         }
         long ping()throws Exception{long start=System.currentTimeMillis();long tick=System.nanoTime();long[] server=request(1,o->{},i->new long[]{i.readLong(),i.readLong()});long end=System.currentTimeMillis(),elapsed=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-tick);if(Math.abs((end-start)-elapsed)>1000||server[1]<server[0])throw new IOException("Relógio mudou durante a medição");return ((server[0]-start)+(server[1]-end))/2;}
         int verify(long cursor,boolean clear,byte[] digest)throws Exception{if(cursor<0||digest.length!=32)throw new IllegalArgumentException("Verificação inválida");return request(12,o->{o.writeLong(cursor);o.writeBoolean(clear);o.write(digest);},i->{int state=i.readUnsignedByte();if(state>2)throw new IOException("Verificação inválida");return state;});}
+        byte[] categories(byte[] base,byte[] local)throws Exception{
+            if(base.length>CategoryExchange.LIMIT||local.length>CategoryExchange.LIMIT)throw new IOException("Category limit");
+            return request(13,o->{o.writeInt(base.length);o.write(base);o.writeInt(local.length);o.write(local);},i->{int n=i.readInt();if(n<1||n>CategoryExchange.LIMIT+1||n!=i.available())throw new IOException("Invalid category result");byte[] data=new byte[n];i.readFully(data);return data;});
+        }
         MobileSnapshot snapshot()throws Exception{return request(10,o->{},i->{int n=i.readInt();if(n<=32||n>MobileSnapshot.MAX_PACKED+32||n!=i.available())throw new IOException("Arquivo inválido");byte[] file=new byte[n];i.readFully(file);return MobileSnapshot.decode(file,desktop);});}
         Page pull(long cursor)throws Exception{return pull(cursor,false);}
         Page pull(long cursor,boolean wait)throws Exception{return request(wait?11:2,o->{o.writeLong(cursor);o.writeInt(LIMIT);},i->{long next=i.readLong();int n=i.readInt();if(n<0||n>LIMIT||next<cursor||(n==0?next!=cursor:next<=cursor))throw new IOException("Página inválida");List<Event> list=new ArrayList<>();for(int j=0;j<n;j++)list.add(readEvent(i));return new Page(next,list);});}

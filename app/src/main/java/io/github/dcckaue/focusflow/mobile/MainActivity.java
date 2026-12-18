@@ -41,7 +41,7 @@ public final class MainActivity extends Activity {
     private static final Locale PT = new Locale("pt","BR");
     private static final String PREFS="focusflow_mobile_v1";
     private final MobilePage[] tabs={MobilePage.DASHBOARD,MobilePage.TASKS,MobilePage.FOCUS,MobilePage.HISTORY,MobilePage.SETTINGS};
-    private static final String[] ICON_NAMES={"ff_home","ff_tasks","ff_focus","ff_history","ff_settings"};
+    private static final String[] ICON_NAMES={"ff_home","ff_tasks","ff_focus","ff_chart","ff_settings"};
     private final int[] icons=new int[ICON_NAMES.length];
     private final Map<String,Integer> resourceIds=new java.util.HashMap<>();
 
@@ -58,11 +58,18 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
     private MobilePalette.Element element;
     private MobilePalette palette;
+    private MobileUi ui;
+    private MobileCategoryIcons categoryIcons;
+    private MobileCategoryCatalog categoryCatalog;
+    private boolean categoryBusy;
     private MobilePage page;
+    private MobileSettingsIndex.Section settingsSection;
+    private String settingsQuery="";
     private boolean light;
     private String deviceId;
-    private LinearLayout root,header,content,nav;
-    private TextView dataStatusLabel,syncStatusText,pairStatusText;
+    private LinearLayout root,content,nav;
+    private TextView syncStatusText,pairStatusText,syncDataText,syncPendingText,syncLastText;
+    private long lastOverviewRefresh;
     private boolean syncProblem=false;
     private ScrollView scroll;
     private View navLine;
@@ -71,26 +78,40 @@ public final class MainActivity extends Activity {
     private MobileData.Dashboard stats;
     private long journalCount;
     private boolean storageOk;
-    private boolean showGoals,showArchived,calendarOpen=true;
-    private int taskStatus;
+    private boolean showGoals,showArchived;
+    private int taskStatus=1,taskListLimit=60;
     private String taskQuery="",taskCategory="",taskPriority="";
+    private String goalQuery="",goalCategory="";
+    private String goalDetailId=null;private int goalDetailTab,goalDetailTaskLimit=40,goalDetailSessionLimit=20,goalListScroll,goalListLimit=40;
+    private LocalDate goalDetailReference;
     private java.time.YearMonth calendarMonth=java.time.YearMonth.now();
     private LocalDate selectedDate;
-    private MobileHistory.Period historyPeriod=MobileHistory.Period.LAST_7;
-    private LocalDate historyAnchor;
-    private java.time.YearMonth historyMonth=java.time.YearMonth.now();
-    private String historyQuery="",historyGoal=null;
-    private int historyPage=0;
-    private static final int HISTORY_PAGE_SIZE=20;
+    private boolean progressSessions;
+    private MobileHistory.Period analyticsPeriod=MobileHistory.Period.WEEK;
+    private LocalDate analyticsAnchor,analyticsDay;
+    private java.time.YearMonth analyticsMonth;
+    private MobileHistoryBrowser.Range historyRange=MobileHistoryBrowser.Range.ALL;
+    private LocalDate historyAnchor,historyFrom,historyTo;
+    private String historyQuery="",historyGoal=null,historyCategory=null;
+    private int historyPage=0,historyPageSize=20;
+    private View historyListHeader;
     private MobileData.Entity focusHead;
     private MobileFocus activeFocus;
     private FocusDial focusDial;
+    private TextView focusToggle,focusCancel,focusReset,focusElapsed,dashboardLive;
+    private String preparedGoal="",preparedTask="";
+    private int focusOverride,restOverride;
     private final android.os.Handler timerHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private long seenTimerChanges;
+    static boolean externalTimerBlocked(){return SNAPSHOT_BUSY.get();}
     private final Runnable timerTick=new Runnable(){public void run(){
+        long generation=FocusForeground.changes.get();
+        if(generation!=seenTimerChanges&&!localMaintenance&&!SNAPSHOT_BUSY.get()){seenTimerChanges=generation;refreshKeepScroll();kickSync();}
         if(!localMaintenance&&!SNAPSHOT_BUSY.get()&&storageOk&&activeFocus!=null&&activeFocus.running()){
-            Instant now=MobileTime.now(MainActivity.this);if(activeFocus.remainingAt(now)==0&&database.mayFinishFocus(focusVersion())){try{database.focusEnd(focusHead.version,true,now);prefs.edit().putBoolean("next_rest",!activeFocus.rest()).apply();Toast.makeText(MainActivity.this,tr(activeFocus.rest()?"Descanso concluído!":"Pomodoro concluído!"),Toast.LENGTH_LONG).show();refreshKeepScroll();}catch(RuntimeException e){refreshKeepScroll();}}
-            else if(focusDial!=null&&page==MobilePage.FOCUS)updateDial();
+            Instant now=MobileTime.now(MainActivity.this);if(activeFocus.remainingAt(now)==0&&database.mayFinishFocus(focusVersion())){try{database.focusEnd(focusHead.version,true,now);prefs.edit().putBoolean("next_rest",!activeFocus.rest()).apply();MobileTimerAlerts.completed(MainActivity.this,activeFocus);Toast.makeText(MainActivity.this,tr(activeFocus.rest()?"Descanso concluído!":"Pomodoro concluído!"),Toast.LENGTH_LONG).show();refreshKeepScroll();}catch(RuntimeException e){refreshKeepScroll();}}
+            else{if(focusDial!=null&&page==MobilePage.FOCUS)updateDial();if(dashboardLive!=null&&page==MobilePage.DASHBOARD)updateDashboardFocus();}
         }
+        if(page==MobilePage.SYNC&&android.os.SystemClock.elapsedRealtime()-lastOverviewRefresh>=1000)updateSyncOverview();
         timerHandler.postDelayed(this,500);
     }};
     private int duration(boolean rest){if(storageOk&&pairState!=null&&pairState.paired&&prefs.getBoolean("auto_sync",false))return database.desktopDuration(pairState.desktop.toString(),rest);int n=prefs.getInt(rest?"rest_minutes":"focus_minutes",rest?10:50);return Math.max(1,Math.min(rest?60:180,n));}
@@ -103,6 +124,7 @@ public final class MainActivity extends Activity {
     private boolean releaseVisible,releaseBusy;
     private AlertDialog downloadDialog;
     private java.io.File pendingUpdate;
+    private static final int QR_REQUEST=606, LAN_REQUEST=607;
     private static final int UPDATE_PERMISSION_REQUEST=9431;
     private long lastReleaseCheck=-1;
     private AlertDialog releaseDialog;
@@ -141,7 +163,7 @@ public final class MainActivity extends Activity {
                 String message;
                 switch(found.status){
                     case CURRENT: message=updateText("Nenhuma atualização mais recente disponível.","No newer update available.");break;
-                    case NO_ASSET: message=updateText("A nova release ainda não contém o APK oficial.","The new release does not yet include the official APK.");break;
+                    case NO_ASSET: message=updateText("A nova release ainda não contém o APK oficial e seu arquivo de verificação.","The new release does not yet include the official APK and its checksum file.");break;
                     case NO_RELEASE: message=updateText("Nenhuma release pública acessível encontrada.","No accessible public release found.");break;
                     default:message=updateText("A versão publicada não segue o padrão v1.0.0.","The published version does not match the v1.0.0 format.");
                 }
@@ -207,6 +229,8 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         for(int i=0;i<ICON_NAMES.length;i++)icons[i]=resourceId("drawable",ICON_NAMES[i]);
         prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
+        if(prefs.contains("timer_overlay")||prefs.contains("timer_overlay_x")||prefs.contains("timer_overlay_y")||prefs.contains("timer.overlay.size")||prefs.contains("timer.overlay.hidden"))
+            prefs.edit().remove("timer_overlay").remove("timer_overlay_x").remove("timer_overlay_y").remove("timer.overlay.size").remove("timer.overlay.hidden").apply();
         element=MobilePalette.Element.parse(prefs.getString("element",null));
         light=prefs.getBoolean("light",false);
         deviceId=prefs.getString("device_id",null);
@@ -215,9 +239,41 @@ public final class MainActivity extends Activity {
             prefs.edit().putString("device_id",deviceId).apply();
         }
         database=new MobileDatabase(this);
-        page=MobilePage.parse(state==null?null:state.getString("page"));
+        page=MobilePage.parse(state==null?null:state.getString("page"));if(MobileTimerAlerts.OPEN_FOCUS.equals(getIntent().getAction())){page=MobilePage.FOCUS;getIntent().setAction(null);}
+        if(state!=null&&page==MobilePage.TASKS){
+            showGoals=state.getBoolean("showGoals",false);showArchived=state.getBoolean("showArchived",false);
+            taskQuery=state.getString("taskQuery","");taskCategory=state.getString("taskCategory","");taskPriority=state.getString("taskPriority","");taskStatus=Math.max(0,Math.min(3,state.getInt("taskStatus",1)));
+            String month=state.getString("calendarMonth"),date=state.getString("selectedDate");
+            if(month!=null)try{calendarMonth=java.time.YearMonth.parse(month);}catch(RuntimeException ignored){}
+            if(date!=null)try{selectedDate=LocalDate.parse(date);}catch(RuntimeException ignored){}
+            goalQuery=state.getString("goalQuery","");goalCategory=state.getString("goalCategory","");
+            goalDetailId=state.getString("goalDetailId");goalDetailTab=Math.max(0,Math.min(2,state.getInt("goalDetailTab",0)));
+            goalListScroll=state.getInt("goalListScroll",0);goalListLimit=Math.max(40,state.getInt("goalListLimit",40));goalDetailTaskLimit=Math.max(40,state.getInt("goalDetailTaskLimit",40));goalDetailSessionLimit=Math.max(20,state.getInt("goalDetailSessionLimit",20));String reference=state.getString("goalDetailReference");
+            if(reference!=null)try{goalDetailReference=LocalDate.parse(reference);}catch(RuntimeException ignored){}
+            if(goalDetailId!=null)showGoals=true;
+        }
+        if(state!=null){
+            boolean legacyStats=state.getBoolean("dashboardDetailed",false);
+            progressSessions=state.getBoolean("progressSessions",page==MobilePage.HISTORY&&!legacyStats);
+            page=MobilePage.restore(page,legacyStats);
+            try{analyticsPeriod=MobileHistory.Period.valueOf(state.getString("analyticsPeriod","WEEK"));}catch(RuntimeException ignored){}
+            try{analyticsAnchor=LocalDate.parse(state.getString("analyticsAnchor"));}catch(RuntimeException ignored){}
+            try{analyticsDay=LocalDate.parse(state.getString("analyticsDay"));}catch(RuntimeException ignored){}
+            try{analyticsMonth=java.time.YearMonth.parse(state.getString("analyticsMonth"));}catch(RuntimeException ignored){}
+        }
+        if(state!=null){
+            try{historyRange=MobileHistoryBrowser.Range.valueOf(state.getString("historyRange","ALL"));}catch(RuntimeException ignored){}
+            try{historyAnchor=LocalDate.parse(state.getString("historyAnchor"));}catch(RuntimeException ignored){}
+            try{historyFrom=LocalDate.parse(state.getString("historyFrom"));}catch(RuntimeException ignored){}
+            try{historyTo=LocalDate.parse(state.getString("historyTo"));}catch(RuntimeException ignored){}
+            historyQuery=state.getString("historyQuery","");historyGoal=state.getString("historyGoal");historyCategory=state.getString("historyCategory");
+            historyPage=state.getInt("historyPage",0);historyPageSize=MobileHistoryBrowser.validSize(state.getInt("historyPageSize",20));
+        }
+        preparedGoal=prefs.getString("focus.prepared.goal","");preparedTask=prefs.getString("focus.prepared.task","");
+        if(state!=null){focusOverride=state.getInt("focusOverride",0);restOverride=state.getInt("restOverride",0);}
+        if(state!=null){settingsSection=MobileSettingsIndex.Section.parse(state.getString("settingsSection"));settingsQuery=state.getString("settingsQuery","");addingDevice=state.getBoolean("addingDevice");syncDetailsExpanded=state.getBoolean("syncDetailsExpanded");showConflicts=state.getBoolean("showConflicts");conflictOffset=state.getInt("conflictOffset");}
         setContentView(resourceId("layout","ff_activity_main"));
-        root=findViewById(resourceId("id","ff_root"));header=findViewById(resourceId("id","ff_header"));content=findViewById(resourceId("id","ff_content"));
+        root=findViewById(resourceId("id","ff_root"));content=findViewById(resourceId("id","ff_content"));
         nav=findViewById(resourceId("id","ff_nav"));navLine=findViewById(resourceId("id","ff_nav_line"));scroll=findViewById(resourceId("id","ff_scroll"));
         if(Build.VERSION.SDK_INT>=30) getWindow().setDecorFitsSystemWindows(false);
         else getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
@@ -230,7 +286,7 @@ public final class MainActivity extends Activity {
             }else view.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
             return insets;
         });
-        root.requestApplyInsets();render();readPairing();renderHeader();
+        root.requestApplyInsets();render();readPairing();
         if(state!=null){int y=state.getInt("scroll",0);scroll.post(()->scroll.scrollTo(0,y));}
         chooseLanguageOnFirstLaunch();
     }
@@ -257,85 +313,1010 @@ public final class MainActivity extends Activity {
         });
     }
 
+    @Override protected void onNewIntent(android.content.Intent intent){super.onNewIntent(intent);if(MobileTimerAlerts.OPEN_FOCUS.equals(intent.getAction())){intent.setAction(null);setIntent(intent);if(page==MobilePage.FOCUS)refreshKeepScroll();else go(MobilePage.FOCUS);}}
     @Override protected void onResume(){super.onResume();if(SNAPSHOT_BUSY.get())showSnapshotProgress();else closeSnapshotProgress();if(root!=null){readPairing();refreshKeepScroll();if(PAIR_BUSY.get()){timerHandler.removeCallbacks(pairingPoll);timerHandler.postDelayed(pairingPoll,500);}}timerHandler.removeCallbacks(timerTick);timerHandler.post(timerTick);syncVisible=true;if(prefs.getBoolean("auto_sync",false)){startNearby();if(page==MobilePage.SYNC)refreshKeepScroll();}FocusForeground.visible=true;updateOutsideTimer();timerHandler.removeCallbacks(syncTick);timerHandler.post(syncTick);resumeReleaseChecks();}
     @Override protected void onPause(){pauseReleaseChecks();if(activeFocus==null)MobileSyncJob.disconnect();stopNearby();syncVisible=false;if(directOfferDialog!=null)directOfferDialog.dismiss();if(directCodeDialog!=null)directCodeDialog.cancel();FocusForeground.visible=false;timerHandler.removeCallbacks(syncTick);timerHandler.removeCallbacks(pairingPoll);timerHandler.removeCallbacks(timerTick);super.onPause();}
     @Override protected void onDestroy(){pauseReleaseChecks();if(downloadDialog!=null){downloadDialog.dismiss();downloadDialog=null;}clearPendingUpdate();stopNearby();syncVisible=false;timerHandler.removeCallbacks(syncTick);timerHandler.removeCallbacks(pairingPoll);timerHandler.removeCallbacks(timerTick);if(database!=null)database.close();closeSnapshotProgress();super.onDestroy();}
-    @Override protected void onSaveInstanceState(Bundle out){out.putString("page",page.name());out.putInt("scroll",scroll.getScrollY());super.onSaveInstanceState(out);}
-    @Override public void onBackPressed(){if(page==MobilePage.SYNC)go(MobilePage.SETTINGS);else if(page!=MobilePage.DASHBOARD)go(MobilePage.DASHBOARD);else super.onBackPressed();}
-    private void go(MobilePage next){if(page==next)return;content.animate().cancel();page=next;if(next==MobilePage.SYNC){addingDevice=false;showConflicts=false;}render();scroll.scrollTo(0,0);if(pixelMotion()&&android.animation.ValueAnimator.areAnimatorsEnabled()){content.setAlpha(0.78f);content.animate().alpha(1f).setDuration(160).start();}else content.setAlpha(1f);}
+    @Override protected void onSaveInstanceState(Bundle out){out.putString("page",page.name());out.putInt("scroll",scroll.getScrollY());out.putBoolean("showGoals",showGoals);out.putBoolean("showArchived",showArchived);out.putString("taskQuery",taskQuery);out.putString("taskCategory",taskCategory);out.putString("taskPriority",taskPriority);out.putInt("taskStatus",taskStatus);out.putString("calendarMonth",calendarMonth.toString());if(selectedDate!=null)out.putString("selectedDate",selectedDate.toString());out.putString("goalQuery",goalQuery);out.putString("goalCategory",goalCategory);out.putString("goalDetailId",goalDetailId);out.putInt("goalDetailTab",goalDetailTab);out.putInt("goalListScroll",goalListScroll);out.putInt("goalListLimit",goalListLimit);out.putInt("goalDetailTaskLimit",goalDetailTaskLimit);out.putInt("goalDetailSessionLimit",goalDetailSessionLimit);if(goalDetailReference!=null)out.putString("goalDetailReference",goalDetailReference.toString());out.putBoolean("progressSessions",progressSessions);out.putString("analyticsPeriod",analyticsPeriod.name());if(analyticsAnchor!=null)out.putString("analyticsAnchor",analyticsAnchor.toString());if(analyticsDay!=null)out.putString("analyticsDay",analyticsDay.toString());if(analyticsMonth!=null)out.putString("analyticsMonth",analyticsMonth.toString());out.putString("historyRange",historyRange.name());if(historyAnchor!=null)out.putString("historyAnchor",historyAnchor.toString());if(historyFrom!=null)out.putString("historyFrom",historyFrom.toString());if(historyTo!=null)out.putString("historyTo",historyTo.toString());out.putString("historyQuery",historyQuery);out.putString("historyGoal",historyGoal);out.putString("historyCategory",historyCategory);out.putInt("historyPage",historyPage);out.putInt("historyPageSize",historyPageSize);out.putInt("focusOverride",focusOverride);out.putInt("restOverride",restOverride);if(settingsSection!=null)out.putString("settingsSection",settingsSection.name());out.putString("settingsQuery",settingsQuery);out.putBoolean("addingDevice",addingDevice);out.putBoolean("syncDetailsExpanded",syncDetailsExpanded);out.putBoolean("showConflicts",showConflicts);out.putInt("conflictOffset",conflictOffset);super.onSaveInstanceState(out);}
+    @Override public void onBackPressed(){if(page==MobilePage.TASKS&&goalDetailId!=null){goalBack();return;}if(page==MobilePage.SYNC){if(addingDevice||showConflicts){addingDevice=false;showConflicts=false;refreshKeepScroll();return;}openSettingsSection(MobileSettingsIndex.Section.SYNC);return;}if(page==MobilePage.SETTINGS&&settingsSection!=null){settingsMenu(false);return;}if(page!=MobilePage.DASHBOARD)go(MobilePage.DASHBOARD);else super.onBackPressed();}
+    private void go(MobilePage next){if(page==next)return;if(next!=MobilePage.TASKS)goalDetailId=null;content.animate().cancel();page=next;if(next==MobilePage.SYNC){addingDevice=false;showConflicts=false;}render();scroll.scrollTo(0,0);if(pixelMotion()&&android.animation.ValueAnimator.areAnimatorsEnabled()){content.setAlpha(0.78f);content.animate().alpha(1f).setDuration(160).start();}else content.setAlpha(1f);}
     private void changeAppearance(MobilePalette.Element next,boolean bright){element=next;light=bright;prefs.edit().putString("element",element.name()).putBoolean("light",light).apply();int y=scroll.getScrollY();render();scroll.post(()->scroll.scrollTo(0,y));}
     private void refreshKeepScroll(){int y=scroll.getScrollY();render();scroll.post(()->scroll.scrollTo(0,y));updateOutsideTimer();}
     private void loadData(){
         MobileFocus previousFocus=activeFocus;
         storageOk=false;records=null;stats=null;focusHead=null;activeFocus=null;
-        try{deviceId=database.identity(deviceId);prefs.edit().putString("device_id",deviceId).apply();focusHead=database.focusHead();activeFocus=focusHead==null||focusHead.deleted()?null:MobileFocus.from(focusHead.fields);Instant now=MobileTime.now(this);if(!localMaintenance&&!SNAPSHOT_BUSY.get()&&activeFocus!=null&&activeFocus.running()&&activeFocus.remainingAt(now)==0&&database.mayFinishFocus(focusVersion())){database.focusEnd(focusHead.version,true,now);prefs.edit().putBoolean("next_rest",!activeFocus.rest()).apply();focusHead=database.focusHead();activeFocus=null;}if(previousFocus!=null&&activeFocus==null&&focusHead!=null&&focusHead.deleted()&&database.focusFinished())prefs.edit().putBoolean("next_rest",!previousFocus.rest()).apply();records=database.snapshot();stats=new MobileData.Dashboard(records,LocalDate.now(),ZoneId.systemDefault());journalCount=database.eventCount();storageOk=true;}catch(RuntimeException e){android.util.Log.e("FocusFlow","Falha ao carregar armazenamento",e);}
+        try{deviceId=database.identity(deviceId);prefs.edit().putString("device_id",deviceId).apply();focusHead=database.focusHead();activeFocus=focusHead==null||focusHead.deleted()?null:MobileFocus.from(focusHead.fields);Instant now=MobileTime.now(this);if(!localMaintenance&&!SNAPSHOT_BUSY.get()&&activeFocus!=null&&activeFocus.running()&&activeFocus.remainingAt(now)==0&&database.mayFinishFocus(focusVersion())){database.focusEnd(focusHead.version,true,now);prefs.edit().putBoolean("next_rest",!activeFocus.rest()).apply();MobileTimerAlerts.completed(this,activeFocus);focusHead=database.focusHead();activeFocus=null;}if(previousFocus!=null&&activeFocus==null&&focusHead!=null&&focusHead.deleted()&&database.focusFinished())prefs.edit().putBoolean("next_rest",!previousFocus.rest()).apply();records=database.snapshot();stats=new MobileData.Dashboard(records,LocalDate.now(),ZoneId.systemDefault());journalCount=database.eventCount();storageOk=true;}catch(RuntimeException e){android.util.Log.e("FocusFlow","Falha ao carregar armazenamento",e);}
     }
     private void storageError(){infoCard(tr("Dados indisponíveis"),"Não foi possível abrir ou validar o banco local. Nenhum dado foi apagado. Tente novamente.",resourceId("drawable","ff_sync"),"Tentar novamente",this::refreshKeepScroll);}
     private void render(){
         loadData();
-        palette=MobilePalette.of(element,light);root.setBackgroundColor(palette.bg);header.setBackgroundColor(palette.bar);nav.setBackgroundColor(palette.bar);navLine.setBackgroundColor(palette.border);
+        palette=MobilePalette.of(element,light);ui=new MobileUi(this,palette);root.setBackgroundColor(palette.bg);nav.setBackgroundColor(palette.bg);navLine.setBackgroundColor(palette.border);
+        int edge=dp(MobileDesign.modernScreen(page)?MobileDesign.PAGE_INSET:20);content.setPadding(edge,dp(12),edge,dp(20));
         if(Build.VERSION.SDK_INT>=30){WindowInsetsController ctl=getWindow().getInsetsController();if(ctl!=null){int mask=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;ctl.setSystemBarsAppearance(light?mask:0,mask);}}
         else getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|(light?(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR):0));
-        renderHeader();renderNav();focusDial=null;content.removeAllViews();
-        switch(page){case DASHBOARD: dashboard();break;case TASKS: tasks();break;case FOCUS: focus();break;case HISTORY: history();break;case SETTINGS: settings();break;case SYNC: sync();break;}
+        renderNav();focusDial=null;focusToggle=null;focusCancel=null;focusReset=null;focusElapsed=null;dashboardLive=null;pairStatusText=null;syncStatusText=null;syncDataText=null;syncPendingText=null;syncLastText=null;content.removeAllViews();
+        switch(page){case DASHBOARD: dashboard();break;case TASKS: tasks();break;case FOCUS: focus();break;case HISTORY: progress();break;case SETTINGS: settings();break;case SYNC: sync();break;}
     }
-    private void renderHeader(){
-        header.removeAllViews();
-        MobilePixelView brand=new MobilePixelView(this,element,palette,true,false,false,pixelMotion());header.addView(brand,new LinearLayout.LayoutParams(dp(42),dp(42)));
-        LinearLayout words=column();words.setPadding(dp(11),0,dp(8),0);header.addView(words,new LinearLayout.LayoutParams(0,-2,1));
-        words.addView(text("FocusFlow",23,palette.accent,true));words.addView(text("MOBILE  •  037",10,palette.muted,true));
-        LinearLayout status=column();status.setGravity(Gravity.CENTER);status.setPadding(dp(8),dp(5),dp(8),dp(5));status.setBackground(ripple(palette.panel,12,palette.border));status.setMinimumHeight(dp(44));
-        status.addView(icon(resourceId("drawable","ff_sync"),20,palette.muted));TextView label=text(dataStatus(),11,palette.muted,true);dataStatusLabel=label;label.setGravity(Gravity.CENTER);status.addView(label);status.setContentDescription(tr("Dispositivos e sincronização"));status.setFocusable(true);status.setOnClickListener(v->go(MobilePage.SYNC));header.addView(status,new LinearLayout.LayoutParams(-2,-2));
+    private void renderNav(){
+        nav.removeAllViews();
+        for(int i=0;i<tabs.length;i++){
+            final MobilePage target=tabs[i];boolean active=page.tabPage()==target;
+            LinearLayout item=ui.navigationItem(tr(target.tab),icons[i],active,isEnglishUi(),()->{if(target==MobilePage.SETTINGS)settingsMenu(true);else go(target);});
+            nav.addView(item,new LinearLayout.LayoutParams(0,-2,1));
+        }
     }
-    private void renderNav(){nav.removeAllViews();for(int i=0;i<tabs.length;i++){final MobilePage target=tabs[i];boolean active=page.tabPage()==target;LinearLayout item=column();item.setGravity(Gravity.CENTER);item.setMinimumHeight(dp(62));item.setPadding(dp(2),dp(7),dp(2),dp(6));item.setBackground(ripple(active?palette.selected:palette.bar,12,0));item.addView(icon(icons[i],23,active?palette.accent:palette.muted));TextView label=text(tr(target.tab),11,active?palette.accent:palette.muted,active);label.setGravity(Gravity.CENTER);label.setPadding(0,dp(4),0,0);item.addView(label,new LinearLayout.LayoutParams(-1,-2));item.setSelected(active);item.setContentDescription(tr(target.title)+(active?", selecionado":""));item.setFocusable(true);item.setOnClickListener(v->go(target));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1);lp.setMargins(dp(2),0,dp(2),0);nav.addView(item,lp);}}
-    private void heading(String title,String subtitle){content.addView(text(title,28,palette.text,true));TextView s=text(subtitle,14,palette.muted,false);s.setPadding(0,dp(4),0,dp(16));content.addView(s);}
-    private void dashboard(){
-        String today=LocalDate.now().format(DateTimeFormatter.ofPattern(isEnglishUi()?"EEEE, MMMM d":"EEEE, d 'de' MMMM",uiLocale()));heading(tr("Seu dia"),today.substring(0,1).toUpperCase(uiLocale())+today.substring(1));
+    private void progress(){
         if(!storageOk){storageError();return;}
-        LinearLayout hero=card();hero.setBackground(shape(palette.selected,18,palette.border));hero.addView(text(tr("ORGANIZE • FOQUE • EVOLUA"),11,palette.accent,true));spacer(hero,10);hero.addView(text(stats.openTasks==0?"Seu tempo, no seu ritmo.":"Você tem "+stats.openTasks+(stats.openTasks==1?" tarefa pendente.":" tarefas pendentes."),24,palette.text,true));spacer(hero,7);hero.addView(text(stats.doneTasks+" tarefas concluídas · "+stats.activeGoals+" objetivos ativos",14,palette.muted,false));spacer(hero,14);hero.addView(action(tr("Planejar meu dia"),true,()->go(MobilePage.TASKS)));addCard(hero);
+        content.addView(ui.segments(new String[]{updateText("Resumo","Summary"),updateText("Sessões","Sessions")},progressSessions?1:0,isEnglishUi(),index->{
+            if(progressSessions==(index==1))return;
+            progressSessions=index==1;render();scroll.scrollTo(0,0);
+        }));
+        spacer(content,MobileDesign.GAP_LG);
+        if(progressSessions)history();else analyticsDashboard();
+    }
+    private void dashboard(){
+        if(!storageOk){storageError();return;}
+        String date=stats.today.format(DateTimeFormatter.ofPattern(isEnglishUi()?"EEEE, MMMM d":"EEEE, d 'de' MMMM",uiLocale()));
+        TextView todayLabel=text(date.substring(0,1).toUpperCase(uiLocale())+date.substring(1),15,palette.muted,true);
+        todayLabel.setPadding(0,dp(4),0,dp(16));content.addView(todayLabel);
+        MobileDashboardSnapshot view=new MobileDashboardSnapshot(records,stats,ZoneId.systemDefault());
+
+        // Home is about today. Long-term metrics now live in Progress.
+        if(activeFocus!=null)dashboardActiveSession();
+        LinearLayout focus=card();
+        LinearLayout heading=new LinearLayout(this);heading.setGravity(Gravity.CENTER_VERTICAL);
+        heading.addView(icon(resourceId("drawable","ff_focus"),22,palette.accent));
+        TextView title=text(updateText("Foco hoje","Focus today"),18,palette.text,true);title.setPadding(dp(8),0,0,0);
+        heading.addView(title,new LinearLayout.LayoutParams(0,-2,1));focus.addView(heading);spacer(focus,MobileDesign.GAP_LG);
+        LinearLayout totals=new LinearLayout(this);totals.setGravity(Gravity.BOTTOM);
+        LinearLayout time=column();time.addView(metricValue(duration(view.stats.minutes),34),new LinearLayout.LayoutParams(-1,-2));spacer(time,4);
+        time.addView(text(updateText("Tempo de foco","Focus time"),13,palette.muted,false));totals.addView(time,new LinearLayout.LayoutParams(0,-2,1.6f));
+        LinearLayout pomodoros=column();pomodoros.addView(metricValue(Long.toString(view.stats.pomodoros),28),new LinearLayout.LayoutParams(-1,-2));spacer(pomodoros,4);pomodoros.addView(text("Pomodoros",13,palette.muted,false));
+        LinearLayout.LayoutParams right=new LinearLayout.LayoutParams(0,-2,1);right.setMarginStart(dp(12));totals.addView(pomodoros,right);focus.addView(totals);
+        spacer(focus,MobileDesign.GAP_LG);analyticsDivider(focus);
+        focus.addView(ui.detailRow(updateText("Sessões de hoje","Today's sessions"),"",0,palette.muted,()->dashboardHistory(view.stats.today)));
+        addCard(focus);
+
+        LinearLayout tasks=card();
+        tasks.addView(text(updateText("Tarefas","Tasks"),18,palette.text,true));spacer(tasks,4);
+        tasks.addView(ui.detailRow(updateText("Para hoje","Due today"),Integer.toString(view.dueToday),resourceId("drawable","ff_calendar"),palette.text,()->dashboardTaskItems(updateText("Tarefas para hoje","Tasks due today"),view.dueTodayTasks,false)));
+        analyticsDivider(tasks);
+        int alert=view.overdue==0?palette.muted:(light?0xffad2828:0xffff8585);
+        tasks.addView(ui.detailRow(updateText("Atrasadas","Overdue"),Integer.toString(view.overdue),resourceId("drawable","ff_tasks"),alert,()->dashboardTaskItems(updateText("Tarefas atrasadas","Overdue tasks"),view.overdueTasks,true)));
+        addCard(tasks);
         companion();
-        section(tr("Visão geral"));LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);metric(row,"Foco hoje",resourceId("drawable","ff_focus"),duration(stats.minutes));metric(row,"Pomodoros hoje",resourceId("drawable","ff_chart"),Long.toString(stats.pomodoros));content.addView(row);spacer(content,10);LinearLayout row2=new LinearLayout(this);row2.setOrientation(LinearLayout.HORIZONTAL);metric(row2,"Tarefas pendentes",resourceId("drawable","ff_tasks"),Long.toString(stats.openTasks));metric(row2,"Objetivos ativos",resourceId("drawable","ff_goal"),Long.toString(stats.activeGoals));content.addView(row2);spacer(content,16);
-        weeklyChart();
-        infoCard(tr("Consistência"),stats.streak+ (stats.streak==1?" dia consecutivo de foco":" dias consecutivos de foco")+" · Calculada pelo histórico concluído.",resourceId("drawable","ff_chart"),"Ver histórico",()->go(MobilePage.HISTORY));
-        section(tr("Próximas ações"));int shown=0;for(MobileData.Entity e:records){if(MobileData.TASK.equals(e.type)&&!"true".equals(e.field("done"))&&shown<3){taskCard(e);shown++;}}if(shown==0)infoCard(tr("Tudo organizado"),"Nenhuma tarefa pendente. Crie uma quando quiser.",resourceId("drawable","ff_tasks"),"Nova tarefa",()->createDialog(false));else content.addView(action(tr("Ver planejamento"),false,()->go(MobilePage.TASKS)));spacer(content,14);
-        infoCard(tr("Conectar ao computador"),"Gerencie o pareamento, as alterações pendentes e os conflitos na central.",resourceId("drawable","ff_sync"),"Ver dispositivos",()->go(MobilePage.SYNC));
+    }
+    /** Show the running session only when one exists; never add an idle focus banner. */
+    private void dashboardActiveSession(){
+        boolean paused=!activeFocus.running();
+        String kind=activeFocus.rest()?updateText("Descanso","Break"):updateText("Foco","Focus");
+        LinearLayout hero=card();hero.setBackground(ripple(palette.selected,MobileDesign.SURFACE_RADIUS,0));hero.setFocusable(true);
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout words=column();words.addView(text(kind+(paused?updateText(" pausado"," paused"):updateText(" em andamento"," in progress")),15,palette.text,true));
+        String linked=activeFocus.taskName.isEmpty()?activeFocus.goalName:activeFocus.taskName;
+        if(!linked.isEmpty()){spacer(words,4);TextView context=text(linked,12,palette.muted,false);context.setMaxLines(1);context.setEllipsize(android.text.TextUtils.TruncateAt.END);words.addView(context);}
+        row.addView(words,new LinearLayout.LayoutParams(0,-2,1.35f));
+        dashboardLive=metricValue("",24);dashboardLive.setTextColor(palette.accent);dashboardLive.setGravity(Gravity.END);
+        LinearLayout.LayoutParams value=new LinearLayout.LayoutParams(0,-2,1);value.setMarginStart(dp(8));row.addView(dashboardLive,value);
+        TextView arrow=text("›",24,palette.accent,false);arrow.setGravity(Gravity.END);row.addView(arrow,new LinearLayout.LayoutParams(dp(18),-2));
+        hero.addView(row);hero.setOnClickListener(v->go(MobilePage.FOCUS));updateDashboardFocus();addCard(hero);
+    }
+    private void dashboardPlanning(boolean goals,boolean create){
+        showGoals=goals;showArchived=false;goalDetailId=null;selectedDate=null;taskQuery="";taskCategory="";taskPriority="";taskStatus=goals?0:1;goalQuery="";goalCategory="";
+        go(MobilePage.TASKS);if(create&&storageOk)createDialog(goals);
+    }
+    private void dashboardHistory(LocalDate day){
+        LocalDate today=stats.today;
+        showDashboardSessions(day==null?today.minusDays(6):day,day==null?today.plusDays(1):day.plusDays(1),null);
+    }
+
+    /** Inspect a period in-place: no page navigation, no mutation of History filters. */
+    private void showDashboardSessions(LocalDate from,LocalDate until,String goal){
+        if(!storageOk||isFinishing()||isDestroyed())return;
+        LocalDate today=stats.today,limit=today.plusDays(1);if(until.isAfter(limit))until=limit;
+        if(!from.isBefore(until))return;
+        ZoneId zone=ZoneId.systemDefault();
+        MobileHistoryBrowser view=new MobileHistoryBrowser(records,MobileHistoryBrowser.Range.CUSTOM,null,from,until.minusDays(1),today,zone,"",goal,null,categoryCatalog()::resolve,this::categoryLabel,0,20);
+        LinearLayout title=column();title.setPadding(dp(20),dp(20),dp(20),dp(8));title.setBackgroundColor(palette.panel);
+        title.addView(text(updateText("Sessões concluídas","Completed sessions"),20,palette.text,true));spacer(title,4);
+        title.addView(text(analyticsDates(from,until),14,palette.muted,false));
+        if(goal!=null){spacer(title,4);title.addView(text(goal.isEmpty()?updateText("Sem objetivo","No goal"):historyGoalLabel(view.all,goal),13,palette.accent,true));}
+        LinearLayout form=dialogFields();
+        LinearLayout totals=card();totals.setBackground(shape(palette.bg,12,palette.border));totals.setPadding(dp(12),dp(12),dp(12),dp(12));
+        totals.addView(text(duration(view.total.minutes),24,palette.accent,true));
+        totals.addView(text(view.total.count+updateText(view.total.count==1?" sessão · ":" sessões · ",view.total.count==1?" session · ":" sessions · ")+view.total.dates.size()+updateText(view.total.dates.size()==1?" dia ativo":" dias ativos",view.total.dates.size()==1?" active day":" active days"),13,palette.muted,false));
+        form.addView(totals);spacer(form,12);
+        ScrollView body=dialogScroll(form);
+        if(view.entries.isEmpty())form.addView(text(updateText("Nenhuma sessão concluída neste período.","No completed sessions in this period."),15,palette.muted,false));
+        else {
+            LinearLayout list=column();form.addView(list,new LinearLayout.LayoutParams(-1,-2));
+            int[] selectedPage={0};
+            LinearLayout nav=new LinearLayout(this);nav.setGravity(Gravity.CENTER_VERTICAL);
+            TextView prev=action("‹",false,()->{}),next=action("›",false,()->{}),position=text("",13,palette.muted,true);position.setGravity(Gravity.CENTER);
+            prev.setContentDescription(updateText("Página anterior","Previous page"));next.setContentDescription(updateText("Próxima página","Next page"));
+            nav.addView(prev,new LinearLayout.LayoutParams(dp(48),-2));nav.addView(position,new LinearLayout.LayoutParams(0,-2,1));nav.addView(next,new LinearLayout.LayoutParams(dp(48),-2));
+            if(view.pages>1){spacer(form,8);form.addView(nav);}
+            Runnable load=()->{
+                list.removeAllViews();
+                int first=selectedPage[0]*view.size,last=Math.min(view.entries.size(),first+view.size);
+                LocalDate lastDay=null;
+                for(MobileHistoryBrowser.Entry entry:view.entries.subList(first,last)){
+                    if(!entry.day.equals(lastDay)){
+                        lastDay=entry.day;
+                        if(!view.window.from.equals(view.window.until.minusDays(1))){list.addView(text(goalDate(entry.day),14,palette.muted,true));spacer(list,6);}
+                    }
+                    LinearLayout item=historySessionCard(entry,zone,false);
+                    item.setBackground(shape(palette.bg,12,palette.border));item.setPadding(dp(12),dp(12),dp(12),dp(12));list.addView(item,new LinearLayout.LayoutParams(-1,-2));spacer(list,8);
+                }
+                position.setText((selectedPage[0]+1)+" / "+view.pages);
+                prev.setEnabled(selectedPage[0]>0);prev.setAlpha(prev.isEnabled()?1f:.45f);
+                next.setEnabled(selectedPage[0]+1<view.pages);next.setAlpha(next.isEnabled()?1f:.45f);
+            };
+            prev.setOnClickListener(v->{if(selectedPage[0]>0){selectedPage[0]--;load.run();body.post(()->body.scrollTo(0,0));}});
+            next.setOnClickListener(v->{if(selectedPage[0]+1<view.pages){selectedPage[0]++;load.run();body.post(()->body.scrollTo(0,0));}});load.run();
+        }
+        AlertDialog dialog=new AlertDialog.Builder(this).setCustomTitle(title).setView(body).setPositiveButton(tr("Fechar"),null).create();
+        dialog.show();
+        if(dialog.getWindow()!=null)dialog.getWindow().setBackgroundDrawable(shape(palette.panel,20,palette.border));
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(palette.accent);
+    }
+    private void dashboardSection(LinearLayout c,String title,String button,Runnable click){
+        LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(text(title,18,palette.text,true),new LinearLayout.LayoutParams(0,-2,1));
+        if(click!=null){TextView more=action(button,false,click);more.setTextSize(12);top.addView(more);}
+        c.addView(top);spacer(c,10);
+    }
+    /** Optional read-only task details; stay on Home rather than switching to Planning. */
+    private void dashboardTaskItems(String heading,List<MobileData.Entity> items,boolean overdue){
+        if(isFinishing()||isDestroyed())return;
+        LinearLayout form=dialogFields();
+        if(items.isEmpty()){
+            form.addView(text(overdue?updateText("Nenhuma tarefa atrasada.","No overdue tasks."):updateText("Nenhuma tarefa pendente para hoje.","No pending tasks due today."),14,palette.muted,false));
+        }
+        for(int i=0;i<items.size();i++){
+            MobileData.Entity item=items.get(i);
+            if(i>0)analyticsDivider(form);
+            LinearLayout row=column();row.setPadding(0,dp(12),0,dp(12));
+            row.addView(text(item.field("title"),16,palette.text,true));
+            String category=categoryLabel(item.field("category"));
+            String detail=overdue?goalDate(LocalDate.parse(item.field("due"))):category;
+            if(overdue&&!category.isEmpty())detail+=" · "+category;
+            if(!detail.isEmpty()){spacer(row,4);row.addView(text(detail,13,palette.muted,false));}
+            form.addView(row);
+        }
+        analyticsDialog(heading+" · "+items.size(),form);
+    }
+    private String analyticsLabel(MobileHistory.Period period){
+        switch(period){case DAY:return updateText("Dia","Day");case WEEK:return updateText("Semana","Week");case MONTH:return updateText("Mês","Month");case YEAR:return updateText("Ano","Year");case LAST_7:return updateText("7 dias","7 days");default:return updateText("30 dias","30 days");}
+    }
+    private String analyticsDates(LocalDate from,LocalDate until){return goalDate(from)+(until.equals(from.plusDays(1))?"":" – "+goalDate(until.minusDays(1)));}
+    private void analyticsHistory(MobileHistory.Period period,LocalDate anchor,String goal){
+        LocalDate day=anchor==null?stats.today:anchor;
+        showDashboardSessions(period.start(day),period.end(day),goal);
+    }
+    private void analyticsDashboard(){
+        LocalDate today=stats.today;ZoneId zone=ZoneId.systemDefault();
+        LocalDate anchor=analyticsAnchor==null?today:analyticsAnchor;
+        MobileAnalytics a=new MobileAnalytics(records,analyticsPeriod,anchor,today,zone);
+
+        // One compact period control, independent of the History page.
+        LinearLayout periodRow=new LinearLayout(this);periodRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView period=action(analyticsLabel(analyticsPeriod)+"  ▾",false,()->analyticsPeriodPicker());
+        period.setTextColor(palette.accent);period.setContentDescription(updateText("Período: ","Period: ")+analyticsLabel(analyticsPeriod));
+        periodRow.addView(period,new LinearLayout.LayoutParams(0,-2,1));
+        if(a.range.canNext(today)){
+            TextView current=action(updateText("Atual","Current"),false,()->{analyticsAnchor=null;refreshKeepScroll();});
+            LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(dp(88),-2);cp.setMarginStart(dp(8));periodRow.addView(current,cp);
+        }
+        content.addView(periodRow);spacer(content,5);
+        LinearLayout nav=new LinearLayout(this);nav.setGravity(Gravity.CENTER_VERTICAL);
+        TextView prev=analyticsArrow("‹",()->{analyticsAnchor=analyticsPeriod.move(a.range.anchor,-1);refreshKeepScroll();});
+        prev.setContentDescription(updateText("Período anterior","Previous period"));nav.addView(prev,new LinearLayout.LayoutParams(dp(48),dp(44)));
+        TextView range=text(analyticsDates(a.range.from,a.range.until),13,palette.muted,true);range.setGravity(Gravity.CENTER);nav.addView(range,new LinearLayout.LayoutParams(0,-2,1));
+        TextView next=analyticsArrow("›",()->{LocalDate n=analyticsPeriod.move(a.range.anchor,1);analyticsAnchor=n.isAfter(today)?null:n;refreshKeepScroll();});
+        next.setContentDescription(updateText("Próximo período","Next period"));next.setEnabled(a.range.canNext(today));next.setAlpha(next.isEnabled()?1f:.35f);nav.addView(next,new LinearLayout.LayoutParams(dp(48),dp(44)));content.addView(nav);spacer(content,12);
+
+        LinearLayout totals=card();
+        totals.addView(text(updateText("Tempo de foco","Focus time"),14,palette.muted,true));spacer(totals,4);
+        TextView main=metricValue(duration(a.total.minutes),34);
+        totals.addView(main,new LinearLayout.LayoutParams(-1,-2));
+        spacer(totals,12);analyticsDivider(totals);spacer(totals,12);
+        LinearLayout metrics=new LinearLayout(this);
+        analyticsSmallMetric(metrics,updateText("Pomodoros","Pomodoros"),a.total.count);
+        analyticsSmallMetric(metrics,updateText("Dias ativos","Active days"),a.total.dates.size());totals.addView(metrics);
+        spacer(totals,12);analyticsDivider(totals);
+        analyticsLink(totals,updateText("Comparar com período anterior","Compare with previous period"),"",()->analyticsComparison(a));
+        addCard(totals);
+
+        if(analyticsPeriod!=MobileHistory.Period.DAY)analyticsChart(a);
+        else {
+            LinearLayout day=card();analyticsLink(day,updateText("Sessões do dia","Day's sessions"),Long.toString(a.total.count),()->analyticsHistory(a.range.period,a.range.anchor,null));addCard(day);
+        }
+        analyticsConsistency(a,today,zone);
+        analyticsGoals(a);
+    }
+    private TextView analyticsArrow(String glyph,Runnable click){
+        TextView v=action(glyph,false,click);v.setBackground(ripple(palette.bg,10,0));v.setTextSize(24);v.setMinHeight(0);v.setMinimumHeight(0);v.setPadding(0,0,0,0);return v;
+    }
+    private void analyticsDivider(LinearLayout parent){
+        View line=new View(this);line.setBackgroundColor(palette.border);parent.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
+    }
+    private void analyticsSmallMetric(LinearLayout row,String label,long value){
+        LinearLayout box=column();box.addView(metricValue(Long.toString(value),25),new LinearLayout.LayoutParams(-1,-2));spacer(box,3);box.addView(text(label,13,palette.muted,false));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);if(row.getChildCount()>0)lp.setMarginStart(dp(16));row.addView(box,lp);
+    }
+    private void analyticsLink(LinearLayout parent,String label,String value,Runnable click){
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setMinimumHeight(dp(48));row.setPadding(0,dp(8),0,dp(8));row.setBackground(ripple(palette.panel,8,0));
+        row.addView(text(label,14,palette.text,true),new LinearLayout.LayoutParams(0,-2,1));
+        if(!value.isEmpty()){TextView amount=text(value,14,palette.muted,true);amount.setGravity(Gravity.END);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);lp.setMarginStart(dp(8));row.addView(amount,lp);}
+        TextView arrow=text("›",22,palette.muted,false);arrow.setGravity(Gravity.END);row.addView(arrow,new LinearLayout.LayoutParams(dp(22),-2));
+        row.setContentDescription(label+(value.isEmpty()?"":": "+value));row.setFocusable(true);row.setOnClickListener(v->click.run());parent.addView(row,new LinearLayout.LayoutParams(-1,-2));
+    }
+    private AlertDialog analyticsDialog(String heading,LinearLayout form){
+        LinearLayout title=column();title.setPadding(dp(20),dp(20),dp(20),dp(8));title.setBackgroundColor(palette.panel);title.addView(text(heading,20,palette.text,true));
+        AlertDialog dialog=new AlertDialog.Builder(this).setCustomTitle(title).setView(dialogScroll(form)).setPositiveButton(tr("Fechar"),null).create();
+        dialog.show();if(dialog.getWindow()!=null)dialog.getWindow().setBackgroundDrawable(shape(palette.panel,20,palette.border));dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(palette.accent);return dialog;
+    }
+    private void analyticsPeriodPicker(){
+        LinearLayout form=dialogFields();
+        final AlertDialog[] opened={null};
+        for(MobileHistory.Period p:MobileHistory.Period.values()){
+            TextView option=action((p==analyticsPeriod?"✓  ":"")+analyticsLabel(p),false,()->{analyticsPeriod=p;analyticsAnchor=null;opened[0].dismiss();refreshKeepScroll();});
+            option.setTextColor(p==analyticsPeriod?palette.accent:palette.text);option.setBackground(ripple(p==analyticsPeriod?palette.selected:palette.panel,8,0));option.setGravity(Gravity.CENTER_VERTICAL);form.addView(option);spacer(form,4);
+        }
+        opened[0]=analyticsDialog(updateText("Período de análise","Analysis period"),form);
+    }
+    private void analyticsComparison(MobileAnalytics a){
+        LinearLayout form=dialogFields();
+        form.addView(text(updateText("Atual: ","Current: ")+analyticsDates(a.range.from,a.range.until),13,palette.muted,false));
+        form.addView(text(updateText("Anterior: ","Previous: ")+analyticsDates(a.range.priorFrom,a.range.priorUntil),13,palette.muted,false));spacer(form,12);
+        analyticsMetric(form,updateText("Tempo de foco","Focus time"),a.total.minutes,a.previous.minutes,true);
+        analyticsMetric(form,updateText("Pomodoros concluídos","Completed pomodoros"),a.total.count,a.previous.count,false);
+        analyticsMetric(form,updateText("Dias ativos","Active days"),a.total.dates.size(),a.previous.dates.size(),false);
+        form.addView(text(updateText("Períodos em andamento comparam apenas os dias decorridos, limitados ao período anterior.","Ongoing periods compare only elapsed days, capped at the previous period."),12,palette.muted,false));
+        analyticsDialog(updateText("Comparação","Comparison"),form);
+    }
+    private void analyticsMetric(LinearLayout parent,String label,long current,long prior,boolean time){
+        parent.addView(text(label,13,palette.muted,true));spacer(parent,3);
+        parent.addView(text(time?duration(current):Long.toString(current),23,palette.text,true));
+        long delta=current-prior;String change=(delta>0?"+":delta<0?"−":"")+(time?duration(Math.abs(delta)):Long.toString(Math.abs(delta)));
+        if(prior>0&&delta!=0)change+=" ("+(delta>0?"+":"−")+Math.round(100d*Math.abs(delta)/prior)+"%)";
+        int color=delta>0?palette.accent:delta<0?(light?0xffad2828:0xffff8585):palette.muted;
+        parent.addView(text(change+" · "+updateText("Anterior: ","Previous: ")+(time?duration(prior):Long.toString(prior)),13,color,false));spacer(parent,12);analyticsDivider(parent);spacer(parent,12);
+    }
+    private String analyticsChartLabel(MobileAnalytics.Point p,boolean monthly){
+        DateTimeFormatter fmt=DateTimeFormatter.ofPattern(monthly?"MMM":isEnglishUi()?"M/d":"d/M",uiLocale());
+        return p.from.format(fmt).replace(".","");
+    }
+    private void analyticsChart(MobileAnalytics a){
+        LinearLayout c=card();c.addView(text(updateText("Distribuição do foco","Focus distribution"),18,palette.text,true));spacer(c,4);
+        boolean monthly=a.range.period==MobileHistory.Period.YEAR;
+        List<MobileAnalytics.Point> points=MobileAnalytics.compactPoints(a.chart,7);
+        boolean grouped=points.size()<a.chart.size();
+        c.addView(text(grouped?updateText("Minutos por intervalo · início","Minutes per interval · start"):monthly?updateText("Minutos por mês","Minutes per month"):updateText("Minutos por dia","Minutes per day"),12,palette.muted,false));spacer(c,12);
+        if(a.total.minutes==0){c.addView(text(updateText("Nenhuma sessão neste período.","No sessions in this period."),14,palette.muted,false));}
+        else{
+            long max=1;for(MobileAnalytics.Point p:points)max=Math.max(max,p.minutes);
+            LinearLayout bars=new LinearLayout(this);bars.setGravity(Gravity.BOTTOM);
+            for(MobileAnalytics.Point p:points){
+                LinearLayout cell=column();cell.setGravity(Gravity.CENTER_HORIZONTAL|Gravity.BOTTOM);cell.setPadding(dp(1),0,dp(1),0);
+                TextView amount=metricValue(p.minutes==0?"":Long.toString(p.minutes),11);amount.setTextColor(palette.muted);amount.setTypeface(Typeface.DEFAULT);amount.setGravity(Gravity.CENTER);
+                cell.addView(amount,new LinearLayout.LayoutParams(-1,dp(20)));
+                LinearLayout track=column();track.setGravity(Gravity.BOTTOM);
+                View fill=new View(this);fill.setBackground(shape(p.minutes==0?palette.border:palette.accent,4,0));
+                track.addView(fill,new LinearLayout.LayoutParams(-1,dp(Math.max(2,(int)(104d*p.minutes/max)))));
+                cell.addView(track,new LinearLayout.LayoutParams(dp(16),dp(104)));
+                View baseline=new View(this);baseline.setBackgroundColor(palette.border);cell.addView(baseline,new LinearLayout.LayoutParams(-1,dp(1)));spacer(cell,6);
+                TextView tick=metricValue(analyticsChartLabel(p,monthly),11);tick.setTextColor(palette.muted);tick.setTypeface(Typeface.DEFAULT);tick.setGravity(Gravity.CENTER);cell.addView(tick,new LinearLayout.LayoutParams(-1,dp(22)));
+                cell.setFocusable(true);cell.setBackground(ripple(palette.panel,6,0));cell.setContentDescription(analyticsDates(p.from,p.until)+": "+duration(p.minutes)+", "+p.count+updateText(" pomodoros. Ver sessões."," pomodoros. View sessions."));
+                cell.setOnClickListener(v->showDashboardSessions(p.from,p.until,null));bars.addView(cell,new LinearLayout.LayoutParams(0,-2,1));
+            }
+            c.addView(bars);spacer(c,8);
+        }
+        analyticsDivider(c);analyticsLink(c,updateText("Ver sessões","View sessions"),"",()->analyticsHistory(a.range.period,a.range.anchor,null));addCard(c);
+    }
+    private void analyticsGoals(MobileAnalytics a){
+        LinearLayout c=card();c.addView(text(updateText("Objetivos","Goals"),18,palette.text,true));spacer(c,6);
+        analyticsLink(c,updateText("Foco por objetivo","Focus by goal"),"",()->analyticsRanking(a));analyticsDivider(c);
+        analyticsLink(c,updateText("Cumprimento de metas","Goal attainment"),a.compliance.periods==0?"—":a.compliance.percent()+"%",()->analyticsCompliance(a));addCard(c);
+    }
+    private void analyticsRanking(MobileAnalytics a){
+        LinearLayout form=dialogFields();
+        form.addView(text(analyticsDates(a.range.from,a.range.until),13,palette.muted,false));spacer(form,12);
+        if(a.groups.isEmpty())form.addView(text(updateText("Nenhuma sessão neste período.","No sessions in this period."),14,palette.muted,false));
+        for(MobileAnalytics.Group g:a.groups){
+            LinearLayout row=column();row.setPadding(0,dp(8),0,dp(8));row.setBackground(ripple(palette.panel,8,0));
+            String name=g.id.isEmpty()?updateText("Sem objetivo","No goal"):g.name.isEmpty()?updateText("Objetivo indisponível","Unavailable goal"):g.name;
+            row.addView(text(name,16,palette.text,true));row.addView(categoryRow(g.category,categoryLabel(g.category),12));spacer(row,5);
+            row.addView(text(duration(g.minutes)+" · "+g.count+" pomodoros · "+(a.total.minutes==0?0:Math.round(100d*g.minutes/a.total.minutes))+"%",13,palette.muted,false));spacer(row,6);progressBar(row,g.minutes,a.total.minutes);
+            row.setFocusable(true);row.setOnClickListener(v->analyticsHistory(a.range.period,a.range.anchor,g.id));form.addView(row);analyticsDivider(form);
+        }
+        analyticsDialog(updateText("Foco por objetivo","Focus by goal"),form);
+    }
+    private void analyticsCompliance(MobileAnalytics a){
+        LinearLayout form=dialogFields();
+        form.addView(text(analyticsDates(a.range.from,a.range.until),13,palette.muted,false));spacer(form,12);
+        if(a.compliance.periods==0)form.addView(text(updateText("Ainda não há períodos completos para avaliar.","No complete goal periods to evaluate yet."),14,palette.muted,false));
+        else{form.addView(text(a.compliance.percent()+"%",30,palette.text,true));form.addView(text(a.compliance.achieved+"/"+a.compliance.periods+updateText(" períodos com meta atingida"," periods with target met"),14,palette.muted,false));spacer(form,8);progressBar(form,a.compliance.achieved,a.compliance.periods);}
+        spacer(form,12);analyticsDivider(form);spacer(form,12);
+        form.addView(text(updateText("Anterior: ","Previous: ")+(a.previousCompliance.periods==0?updateText("sem período completo","no complete period"):a.previousCompliance.percent()+"% · "+a.previousCompliance.achieved+"/"+a.previousCompliance.periods),13,palette.muted,false));
+        spacer(form,8);form.addView(text(updateText("Avalia períodos encerrados, sem alteração de meta, de objetivos atualmente ativos.","Includes closed periods with unchanged targets for currently active goals."),12,palette.muted,false));
+        analyticsDialog(updateText("Cumprimento de metas","Goal attainment"),form);
+    }
+    private void analyticsConsistency(MobileAnalytics a,LocalDate today,ZoneId zone){
+        java.time.YearMonth now=java.time.YearMonth.from(today);
+        if(analyticsMonth==null||analyticsMonth.isAfter(now))analyticsMonth=now;
+        int year=analyticsMonth.getYear();
+        LocalDate first=LocalDate.of(year,1,1);
+        if(analyticsDay==null||analyticsDay.isAfter(today)||analyticsDay.getYear()!=year)analyticsDay=year==today.getYear()?today:first;
+        Map<LocalDate,MobileHistory.Total> days=MobileAnalytics.yearDays(a.sessions,year,zone,today);
+        long yearMinutes=0;for(MobileHistory.Total total:days.values())yearMinutes+=total.minutes;
+        LinearLayout c=card();c.addView(text(updateText("Consistência","Consistency"),18,palette.text,true));spacer(c,8);
+        LinearLayout nav=new LinearLayout(this);nav.setGravity(Gravity.CENTER_VERTICAL);
+        TextView prev=analyticsArrow("‹",()->{analyticsMonth=analyticsMonth.minusYears(1);analyticsDay=null;refreshKeepScroll();});
+        prev.setContentDescription(updateText("Ano anterior","Previous year"));nav.addView(prev,new LinearLayout.LayoutParams(dp(48),dp(44)));
+        TextView yearText=text(Integer.toString(year),18,palette.text,true);yearText.setGravity(Gravity.CENTER);nav.addView(yearText,new LinearLayout.LayoutParams(0,-2,1));
+        TextView next=analyticsArrow("›",()->{analyticsMonth=analyticsMonth.plusYears(1);if(analyticsMonth.isAfter(now))analyticsMonth=now;analyticsDay=null;refreshKeepScroll();});
+        next.setContentDescription(updateText("Próximo ano","Next year"));next.setEnabled(year<today.getYear());next.setAlpha(next.isEnabled()?1f:.4f);nav.addView(next,new LinearLayout.LayoutParams(dp(48),dp(44)));c.addView(nav);
+        spacer(c,6);c.addView(text(days.size()+updateText(" dias ativos · "," active days · ")+duration(yearMinutes),14,palette.muted,true));
+        if(year==today.getYear()){
+            spacer(c,4);c.addView(text(updateText("Sequência atual: ","Current streak: ")+stats.streak+updateText(stats.streak==1?" dia":" dias",stats.streak==1?" day":" days"),12,palette.muted,false));
+        }
+        spacer(c,8);
+
+        // Like the desktop heatmap: Monday at the top, weeks from left to right.
+        List<LocalDate> cells=MobileAnalytics.yearGrid(year);
+        int columns=cells.size()/7,cellSize=dp(18),gap=dp(3),step=cellSize+gap,headerHeight=dp(24);
+        LinearLayout board=new LinearLayout(this);board.setGravity(Gravity.TOP);
+        LinearLayout weekdays=column();weekdays.addView(new View(this),new LinearLayout.LayoutParams(dp(28),headerHeight));
+        String[] names=isEnglishUi()?new String[]{"Mon","","Wed","","Fri","","Sun"}:new String[]{"Seg","","Qua","","Sex","","Dom"};
+        for(String name:names){
+            TextView label=text(name,10,palette.muted,false);label.setGravity(Gravity.CENTER_VERTICAL);
+            weekdays.addView(label,new LinearLayout.LayoutParams(dp(28),step));
+        }
+        board.addView(weekdays);
+        android.widget.HorizontalScrollView horizontal=new android.widget.HorizontalScrollView(this);
+        horizontal.setHorizontalScrollBarEnabled(true);horizontal.setFillViewport(false);
+        LinearLayout strip=column();
+        LinearLayout months=new LinearLayout(this);
+        int startColumn=first.getDayOfWeek().getValue()-1;
+        // Month labels span their week columns; the first day determines the label position.
+        for(int m=1;m<=12;m++){
+            LocalDate month=LocalDate.of(year,m,1);
+            int col=(startColumn+month.getDayOfYear()-1)/7;
+            int end=m==12?columns:(startColumn+month.plusMonths(1).getDayOfYear()-1)/7;
+            TextView label=text(month.format(DateTimeFormatter.ofPattern("MMM",uiLocale())),11,palette.muted,true);
+            label.setSingleLine(true);label.setGravity(Gravity.CENTER_VERTICAL);
+            months.addView(label,new LinearLayout.LayoutParams((end-col)*step,headerHeight));
+        }
+        strip.addView(months);
+        for(int weekday=0;weekday<7;weekday++){
+            LinearLayout row=new LinearLayout(this);
+            for(int week=0;week<columns;week++){
+                LocalDate day=cells.get(week*7+weekday);
+                View cell=new View(this);
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(cellSize,cellSize);lp.setMargins(0,0,gap,gap);
+                if(day!=null){
+                    MobileHistory.Total total=days.get(day);long minutes=total==null?0:total.minutes;boolean future=day.isAfter(today);
+                    int color=future?palette.bg:heatColor(MobileAnalytics.heatLevel(minutes));
+                    cell.setBackground(shape(color,3,day.equals(today)?palette.accent:future?0:palette.border));
+                    cell.setContentDescription(goalDate(day)+" · "+duration(minutes)+(future?updateText(" · Dia futuro"," · Future day"):""));
+                    if(!future){cell.setFocusable(true);cell.setOnClickListener(v->{analyticsDay=day;dashboardHistory(day);});}
+                }
+                row.addView(cell,lp);
+            }
+            strip.addView(row);
+        }
+        horizontal.addView(strip,new android.widget.FrameLayout.LayoutParams(-2,-2));
+        board.addView(horizontal,new LinearLayout.LayoutParams(0,-2,1));c.addView(board);
+        int anchorColumn=(startColumn+analyticsDay.getDayOfYear()-1)/7;
+        horizontal.post(()->horizontal.scrollTo(Math.max(0,anchorColumn*step-horizontal.getWidth()/2),0));
+        spacer(c,10);
+        LinearLayout legend=new LinearLayout(this);legend.setGravity(Gravity.CENTER_VERTICAL|Gravity.RIGHT);
+        legend.addView(text(updateText("Menos","Less"),12,palette.muted,false));
+        for(int i=0;i<5;i++){View color=new View(this);color.setBackground(shape(heatColor(i),3,palette.border));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(14),dp(14));lp.setMargins(dp(4),0,0,0);legend.addView(color,lp);}
+        TextView more=text(updateText("Mais","More"),12,palette.muted,false);more.setPadding(dp(5),0,0,0);legend.addView(more);c.addView(legend);
+        spacer(c,6);c.addView(text(updateText("Deslize e toque nos dias","Swipe and tap a day"),12,palette.muted,false));
+        addCard(c);
     }
     private String duration(long min){return min<60?min+" min":(min/60)+"h "+String.format(PT,"%02d",min%60)+"m";}
-    private void metric(LinearLayout row,String name,int icon,String value){LinearLayout box=card();box.setPadding(dp(12),dp(12),dp(12),dp(12));box.addView(icon(icon,20,palette.accent));spacer(box,8);box.addView(text(value,23,palette.text,true));box.addView(text(name,12,palette.muted,false));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1);if(row.getChildCount()>0)lp.setMarginStart(dp(10));row.addView(box,lp);}
-    private void weeklyChart(){LinearLayout c=card();c.addView(text(tr("Últimos 7 dias"),18,palette.text,true));spacer(c,5);long total=0,max=1;for(long m:stats.dailyMinutes){total+=m;max=Math.max(max,m);}c.addView(text(duration(total)+" de foco concluído",13,palette.muted,false));spacer(c,14);LinearLayout bars=new LinearLayout(this);bars.setGravity(Gravity.BOTTOM);for(int i=0;i<7;i++){LinearLayout day=column();day.setGravity(Gravity.CENTER_HORIZONTAL|Gravity.BOTTOM);TextView num=text(Long.toString(stats.dailyMinutes[i]),10,palette.muted,false);num.setGravity(Gravity.CENTER);day.addView(num);spacer(day,4);LinearLayout track=column();track.setGravity(Gravity.BOTTOM);track.setBackground(shape(palette.bg,5,0));View fill=new View(this);fill.setBackground(shape(stats.dailyMinutes[i]==0?palette.border:palette.accent,5,0));track.addView(fill,new LinearLayout.LayoutParams(-1,dp(Math.max(3,(int)(68d*stats.dailyMinutes[i]/max)))));day.addView(track,new LinearLayout.LayoutParams(dp(18),dp(72)));spacer(day,6);LocalDate d=stats.today.minusDays(6-i);day.addView(text(d.format(DateTimeFormatter.ofPattern("dd/MM",PT)),10,palette.muted,false));day.setContentDescription(d+": "+stats.dailyMinutes[i]+" minutos de foco");bars.addView(day,new LinearLayout.LayoutParams(0,-2,1));}c.addView(bars);addCard(c);}
-    private void tasks(){
-        heading(tr("Planejamento"),"Organize tarefas e objetivos neste celular.");if(!storageOk){storageError();return;}
-        LinearLayout tabs=new LinearLayout(this);choice(tabs,tr("Tarefas"),!showGoals,()->{showGoals=false;refreshKeepScroll();});choice(tabs,tr("Objetivos"),showGoals,()->{showGoals=true;refreshKeepScroll();});content.addView(tabs);spacer(content,14);
-        if(showGoals){
-            content.addView(action(tr("+ Novo objetivo"),true,()->createDialog(true)));spacer(content,12);
-            LinearLayout filters=new LinearLayout(this);choice(filters,tr("Ativos"),!showArchived,()->{showArchived=false;refreshKeepScroll();});choice(filters,tr("Arquivados"),showArchived,()->{showArchived=true;refreshKeepScroll();});content.addView(filters);spacer(content,12);
-            int n=0;for(MobileData.Entity e:records)if(MobileData.GOAL.equals(e.type)&&MobilePlanning.archived(e)==showArchived){goalCard(e);n++;}if(n==0)infoCard(tr("Nenhum objetivo"),showArchived?"Nenhum objetivo arquivado.":"Crie uma meta diária, semanal ou mensal.",resourceId("drawable","ff_goal"),null,null);return;
-        }
-        content.addView(action(tr("+ Nova tarefa"),true,()->createDialog(false)));spacer(content,12);
-        calendar();LinearLayout filter=card();filter.addView(text("Filtros · "+MobilePlanning.STATUSES[taskStatus],16,palette.text,true));spacer(filter,6);
-        filter.addView(text((taskQuery.isEmpty()?"Sem busca":taskQuery)+" · "+(taskCategory.isEmpty()?"Todas as categorias":taskCategory)+" · "+(taskPriority.isEmpty()?"Todas as prioridades":MobilePlanning.priorityLabel(taskPriority)),12,palette.muted,false));spacer(filter,8);
-        LinearLayout fr=new LinearLayout(this);choice(fr,tr("Filtrar"),false,this::filterDialog);choice(fr,tr("Limpar"),false,()->{taskStatus=0;taskQuery="";taskCategory="";taskPriority="";selectedDate=null;refreshKeepScroll();});filter.addView(fr);addCard(filter);
-        List<MobileData.Entity> items=MobilePlanning.tasks(records,taskQuery,taskStatus,taskCategory,taskPriority,selectedDate,LocalDate.now());section(items.size()+" tarefas encontradas");for(MobileData.Entity e:items)taskCard(e);if(items.isEmpty())infoCard(tr("Nenhuma tarefa encontrada"),"Crie uma tarefa ou altere os filtros.",resourceId("drawable","ff_tasks"),null,null);
+    private void metric(LinearLayout row,String name,int icon,String value){LinearLayout box=card();box.setPadding(dp(12),dp(12),dp(12),dp(12));addMetricTop(box,icon,palette.accent,value,23);spacer(box,4);box.addView(text(name,12,palette.muted,false));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1);if(row.getChildCount()>0)lp.setMarginStart(dp(10));row.addView(box,lp);}
+    private MobileCategoryIcons categoryIcons(){
+        if(categoryIcons==null)categoryIcons=new MobileCategoryIcons(this);
+        return categoryIcons;
     }
-    private void calendar(){
-        LinearLayout c=card();LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title=text(tr("Calendário"),17,palette.text,true);top.addView(title,new LinearLayout.LayoutParams(0,-2,1));top.addView(action(calendarOpen?"Recolher":"Expandir",false,()->{calendarOpen=!calendarOpen;refreshKeepScroll();}));c.addView(top);
-        if(calendarOpen){spacer(c,8);LinearLayout months=new LinearLayout(this);months.setGravity(Gravity.CENTER_VERTICAL);months.addView(action("‹",false,()->{calendarMonth=calendarMonth.minusMonths(1);refreshKeepScroll();}),new LinearLayout.LayoutParams(dp(48),-2));TextView month=text(calendarMonth.format(DateTimeFormatter.ofPattern("MMMM yyyy",uiLocale())),15,palette.text,true);month.setGravity(Gravity.CENTER);months.addView(month,new LinearLayout.LayoutParams(0,-2,1));months.addView(action("›",false,()->{calendarMonth=calendarMonth.plusMonths(1);refreshKeepScroll();}),new LinearLayout.LayoutParams(dp(48),-2));c.addView(months);spacer(c,6);
-            LinearLayout labels=new LinearLayout(this);for(String day:new String[]{"D","S","T","Q","Q","S","S"}){TextView l=text(day,12,palette.muted,true);l.setGravity(Gravity.CENTER);labels.addView(l,new LinearLayout.LayoutParams(0,-2,1));}c.addView(labels);
-            Map<LocalDate,Integer> counts=MobilePlanning.dueCounts(records,calendarMonth);int offset=MobilePlanning.monthOffset(calendarMonth),days=calendarMonth.lengthOfMonth();
-            for(int week=0;week<(offset+days+6)/7;week++){LinearLayout row=new LinearLayout(this);for(int col=0;col<7;col++){int day=week*7+col-offset+1;LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(48),1);lp.setMargins(dp(1),dp(1),dp(1),dp(1));if(day<1||day>days){row.addView(new View(this),lp);continue;}LocalDate date=calendarMonth.atDay(day);int n=counts.getOrDefault(date,0);boolean chosen=date.equals(selectedDate),today=date.equals(LocalDate.now());TextView cell=action(day+(n>0?"\n"+n:""),chosen,()->{selectedDate=date.equals(selectedDate)?null:date;refreshKeepScroll();});cell.setPadding(0,0,0,0);cell.setTextSize(12);cell.setBackground(ripple(chosen?palette.accent:palette.bg,8,today&&!chosen?palette.accent:palette.border));cell.setContentDescription(date.format(DateTimeFormatter.ofPattern("dd/MM/yyyy"))+", "+n+" tarefas"+(chosen?", selecionado":""));row.addView(cell,lp);}c.addView(row);}
-            spacer(c,8);c.addView(text(tr("Números abaixo dos dias indicam tarefas com prazo."),12,palette.muted,false));
+    private MobileCategoryCatalog categoryCatalog(){
+        if(categoryCatalog==null){
+            categoryCatalog=new MobileCategoryCatalog(new java.io.File(getFilesDir(),"categories-local.properties").toPath(),categoryIcons().ids());
+            try{categoryCatalog.load();}catch(java.io.IOException error){android.util.Log.e("FocusFlow","Category catalog preserved",error);}
         }
-        spacer(c,8);LinearLayout controls=new LinearLayout(this);choice(controls,tr("Hoje"),false,()->{calendarMonth=java.time.YearMonth.now();selectedDate=LocalDate.now();refreshKeepScroll();});choice(controls,tr("Todos os dias"),selectedDate==null,()->{selectedDate=null;refreshKeepScroll();});c.addView(controls);if(selectedDate!=null){spacer(c,6);c.addView(text("Prazo selecionado: "+dateLabel(selectedDate.toString()),13,palette.accent,true));}addCard(c);
+        return categoryCatalog;
+    }
+    private List<String> categoryIds(){
+        java.util.Set<String> ids=new java.util.LinkedHashSet<>(MobileCategories.defaultIds());
+        for(MobileData.Entity e:records)if(!e.deleted()&&(MobileData.TASK.equals(e.type)||MobileData.GOAL.equals(e.type))&&!e.field("category").isEmpty())ids.add(e.field("category"));
+        for(MobileCategoryCatalog.Item item:categoryCatalog().all())ids.add(item.id);
+        ids.removeIf(id->!id.equals(categoryCatalog().resolve(id)));
+        List<String> result=new ArrayList<>(ids);
+        result.sort(java.util.Comparator.comparing(id->MobilePlanning.normalize(categoryLabel(id))));
+        return result;
+    }
+    private String categoryLabel(String id){
+        if(id==null||id.isEmpty())return tr(MobileCategories.NONE);
+        if("Todas as categorias".equals(id))return updateText("Todas as categorias","All categories");
+        MobileCategoryCatalog.Item item=categoryCatalog().get(id);
+        return item.translatedDefault?tr(item.name):item.name;
+    }
+    private LinearLayout categoryRow(String id,String description,int fontSize){
+        MobileCategories.Entry entry=categoryCatalog().get(id).art();
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);
+        View glyph=categoryIcons().view(this,entry.icon,MobileCategoryIcons.categoryColor(entry,light));
+        LinearLayout.LayoutParams mark=new LinearLayout.LayoutParams(dp(24),dp(24));mark.setMarginEnd(dp(8));row.addView(glyph,mark);
+        row.addView(text(description,fontSize,palette.muted,false),new LinearLayout.LayoutParams(0,-2,1));return row;
+    }
+    private android.widget.Spinner categoryDropdown(LinearLayout parent,String label,List<String> ids,int selected){
+        parent.addView(text(tr(label),13,palette.muted,true));
+        android.widget.Spinner spinner=new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<String> adapter=new android.widget.ArrayAdapter<String>(this,android.R.layout.simple_spinner_item,ids){
+            private View row(int position){
+                String id=getItem(position);LinearLayout r=categoryRow(id,categoryLabel(id),15);
+                r.setPadding(dp(8),dp(10),dp(8),dp(10));r.setMinimumHeight(dp(48));r.setBackgroundColor(palette.panel);return r;
+            }
+            @Override public View getView(int position,View convert,android.view.ViewGroup parent){return row(position);}
+            @Override public View getDropDownView(int position,View convert,android.view.ViewGroup parent){return row(position);}
+        };
+        spinner.setAdapter(adapter);spinner.setSelection(Math.max(0,selected));spinner.setMinimumHeight(dp(48));
+        parent.addView(spinner,new LinearLayout.LayoutParams(-1,-2));spacer(parent,10);return spinner;
+    }
+    private void categoryGallery(){ chooseCategoryIcon(null); }
+    private void chooseCategoryIcon(java.util.function.Consumer<String> onPick){
+        LinearLayout panel=dialogFields();
+        TextView count=text("",13,palette.muted,false);panel.addView(count);
+        EditText search=field(panel,updateText("Buscar ícone","Search icon"),"",80,false);
+        android.widget.ListView list=new android.widget.ListView(this);
+        int height=Math.min(dp(360),getResources().getDisplayMetrics().heightPixels/2);
+        panel.addView(list,new LinearLayout.LayoutParams(-1,height));
+        final List<MobileCategories.Art> matches=new ArrayList<>();
+        android.widget.BaseAdapter adapter=new android.widget.BaseAdapter(){
+            public int getCount(){return matches.size();}
+            public Object getItem(int position){return matches.get(position);}
+            public long getItemId(int position){return position;}
+            public View getView(int position,View convert,android.view.ViewGroup parent){
+                MobileCategories.Art a=matches.get(position);
+                LinearLayout row=new LinearLayout(MainActivity.this);row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(10),dp(8),dp(10),dp(8));
+                row.addView(categoryIcons().view(MainActivity.this,a.id,palette.accent),new LinearLayout.LayoutParams(dp(32),dp(32)));
+                TextView title=text(a.label(isEnglishUi()),15,palette.text,true);title.setPadding(dp(12),0,0,0);
+                row.addView(title,new LinearLayout.LayoutParams(0,-2,1));return row;
+            }
+        };
+        list.setAdapter(adapter);
+        Runnable refresh=()->{matches.clear();matches.addAll(categoryIcons().search(search.getText().toString()));count.setText(matches.size()+" / "+categoryIcons().count()+" "+updateText("ícones","icons"));adapter.notifyDataSetChanged();list.setSelection(0);};
+        search.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){refresh.run();}
+            public void afterTextChanged(android.text.Editable e){}
+        });refresh.run();
+        AlertDialog gallery=new AlertDialog.Builder(this).setTitle(onPick==null?updateText("Biblioteca de ícones","Icon library"):updateText("Escolher ícone","Choose icon")).setView(panel).setPositiveButton(tr("Fechar"),null).create();
+        if(onPick!=null)list.setOnItemClickListener((parent,v,position,id)->{String selected=matches.get(position).id;gallery.dismiss();onPick.accept(selected);});
+        gallery.show();
+    }
+    private int categoryLinkCount(String id){
+        int count=0;
+        for(MobileData.Entity e:records)if(!e.deleted()&&(MobileData.TASK.equals(e.type)||MobileData.GOAL.equals(e.type))&&id.equals(e.field("category")))count++;
+        return count;
+    }
+    private void manageCategories(){
+        if(!storageOk)return;
+        LinearLayout form=dialogFields();
+        TextView warning=text(updateText("Sincronize as categorias antes de editar no PC. A troca preserva os IDs e não altera tarefas ou objetivos.","Sync categories before editing on the PC. Exchange preserves IDs and does not change tasks or goals."),12,palette.muted,false);
+        form.addView(warning);spacer(form,10);
+        EditText search=field(form,updateText("Buscar categoria","Search category"),"",80,false);
+        LinearLayout tools=new LinearLayout(this);
+        android.widget.ListView list=new android.widget.ListView(this);
+        list.setDivider(null);list.setDividerHeight(dp(5));
+        int height=Math.min(dp(360),getResources().getDisplayMetrics().heightPixels/3);
+        final List<String> visible=new ArrayList<>();
+        final Runnable[] refresh={null};
+        android.widget.BaseAdapter adapter=new android.widget.BaseAdapter(){
+            public int getCount(){return visible.size();}
+            public Object getItem(int position){return visible.get(position);}
+            public long getItemId(int position){return position;}
+            public View getView(int position,View unused,android.view.ViewGroup parent){
+                String id=visible.get(position);
+                LinearLayout row=new LinearLayout(MainActivity.this);row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(8),dp(5),dp(5),dp(5));row.setBackground(shape(palette.bg,10,palette.border));
+                LinearLayout title=categoryRow(id,categoryLabel(id),15);row.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+                TextView edit=action(tr("Editar"),false,()->editCategory(id,refresh[0]));row.addView(edit,new LinearLayout.LayoutParams(-2,-2));
+                if(!MobileCategories.isDefault(id)&&categoryCatalog().contains(id)){
+                    TextView remove=action(tr("Excluir"),false,()->confirmCategoryRemoval(id,refresh[0]));
+                    row.addView(remove,new LinearLayout.LayoutParams(-2,-2));
+                }
+                return row;
+            }
+        };
+        list.setAdapter(adapter);
+        refresh[0]=()->{
+            visible.clear();String q=MobilePlanning.normalize(search.getText().toString());
+            for(String id:categoryIds())if(!MobileCategories.NONE.equals(id)&&id.equals(categoryCatalog().resolve(id))&&MobilePlanning.normalize(categoryLabel(id)).contains(q))visible.add(id);
+            adapter.notifyDataSetChanged();
+        };
+        search.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){refresh[0].run();}
+            public void afterTextChanged(android.text.Editable e){}
+        });
+        TextView create=action(updateText("+ Nova categoria","+ New category"),true,()->editCategory(null,refresh[0]));
+        tools.addView(create,new LinearLayout.LayoutParams(0,-2,1));spacer(form,4);form.addView(tools);
+        form.addView(action(updateText("Biblioteca de ícones","Icon library"),false,this::categoryGallery));spacer(form,8);
+        form.addView(action(updateText("Sincronizar categorias com PC","Sync categories with PC"),false,()->syncCategories(refresh[0])));spacer(form,8);
+        form.addView(list,new LinearLayout.LayoutParams(-1,height));refresh[0].run();
+        AlertDialog manager=new AlertDialog.Builder(this).setTitle(updateText("Categorias","Categories")).setView(form).setPositiveButton(tr("Fechar"),null).create();
+        manager.show();if(manager.getWindow()!=null)manager.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN|android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+    }
+    private void syncCategories(Runnable after){
+        if(categoryBusy||!storageOk)return;
+        if(pairState==null||!pairState.paired||!prefs.getBoolean("auto_sync",false)){Toast.makeText(this,updateText("Conecte ao PC e ative a sincronização.","Connect to the PC and enable sync."),Toast.LENGTH_LONG).show();return;}
+        if(!PAIR_BUSY.compareAndSet(false,true)){Toast.makeText(this,updateText("Aguarde a troca atual e tente novamente.","Wait for the current transfer and retry."),Toast.LENGTH_SHORT).show();return;}
+        categoryBusy=true;
+        final UUID owner=UUID.fromString(deviceId);final android.content.Context app=getApplicationContext();
+        final android.app.ProgressDialog progress=android.app.ProgressDialog.show(this,updateText("Categorias","Categories"),updateText("Sincronizando…","Syncing…"),true,false);
+        PAIR_WORK.execute(()->{
+            String error=null;try{MobileCategorySync.run(app,owner);}catch(Exception e){error=e.getMessage();}
+            final String result=error;PAIR_BUSY.set(false);
+            runOnUiThread(()->{categoryBusy=false;if(isFinishing()||isDestroyed())return;progress.dismiss();
+                categoryCatalog=null;after.run();refreshKeepScroll();
+                new AlertDialog.Builder(this).setTitle(updateText("Categorias","Categories")).setMessage(result==null?updateText("Catálogos sincronizados.","Catalogs synchronized."):result).setPositiveButton("OK",null).show();
+            });
+        });
+    }
+    private void editCategory(String id,Runnable after){
+        if(categoryBusy)return;
+        if(!categoryCatalog().writable()||categoryIcons().count()!=200){
+            Toast.makeText(this,updateText("Catálogo indisponível. Arquivo original preservado.","Catalog unavailable. Original file preserved."),Toast.LENGTH_LONG).show();return;
+        }
+        MobileCategoryCatalog.Item item=id==null?null:categoryCatalog().get(id);
+        LinearLayout form=dialogFields();
+        EditText name=field(form,updateText("Nome da categoria","Category name"),item==null?"":item.name,80,false);
+        final String[] selected={item==null?"tag":item.icon};
+        final Runnable[] onPreview={null};
+        LinearLayout preview=new LinearLayout(this);preview.setGravity(Gravity.CENTER_VERTICAL);form.addView(preview);
+        form.addView(action(updateText("Escolher ícone","Choose icon"),false,()->chooseCategoryIcon(icon->{selected[0]=icon;if(onPreview[0]!=null)onPreview[0].run();})));
+        spacer(form,12);
+        EditText color=field(form,updateText("Cor (Hex)","Color (Hex)"),item==null?"#a78bfa":item.color,7,false);
+        color.setSingleLine(true);color.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        String[] colors={"#a78bfa","#60a5fa","#38bdf8","#2dd4bf","#34d399","#4ade80","#fbbf24","#fb923c","#f87171","#f472b6","#e879f9","#818cf8","#94a3b8","#64748b","#ffffff","#111827"};
+        for(int i=0;i<colors.length;i+=8){
+            LinearLayout row=new LinearLayout(this);
+            for(int j=i;j<i+8;j++){
+                final String hex=colors[j];View swatch=new View(this);swatch.setBackground(shape(Color.parseColor(hex),9,palette.border));swatch.setContentDescription(hex);swatch.setOnClickListener(v->color.setText(hex));
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(32),1);lp.setMargins(dp(2),dp(2),dp(2),dp(2));row.addView(swatch,lp);
+            }
+            form.addView(row);
+        }
+        Runnable redraw=()->{
+            preview.removeAllViews();String hex=color.getText().toString();if(!hex.matches("#[0-9a-fA-F]{6}"))hex="#94a3b8";
+            MobileCategories.Entry art=new MobileCategories.Entry("",selected[0],hex);
+            preview.addView(categoryIcons().view(this,selected[0],MobileCategoryIcons.categoryColor(art,light)),new LinearLayout.LayoutParams(dp(44),dp(44)));
+            String title=name.getText().toString().trim();preview.addView(text(title.isEmpty()?updateText("Prévia","Preview"):title,17,palette.text,true),new LinearLayout.LayoutParams(0,-2,1));
+        };
+        onPreview[0]=redraw;
+        android.text.TextWatcher watcher=new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){redraw.run();}
+            public void afterTextChanged(android.text.Editable e){}
+        };
+        name.addTextChangedListener(watcher);color.addTextChangedListener(watcher);redraw.run();
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(id==null?updateText("Nova categoria","New category"):updateText("Editar categoria","Edit category")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Salvar"),null).create();
+        dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button->{
+            try{
+                categoryCatalog().save(id,name.getText().toString(),selected[0],color.getText().toString());
+                dialog.dismiss();after.run();refreshKeepScroll();
+            }catch(IllegalArgumentException e){Toast.makeText(this,updateText("Confira o nome (único) e a cor #RRGGBB.","Check the unique name and #RRGGBB color."),Toast.LENGTH_LONG).show();}
+            catch(java.io.IOException e){Toast.makeText(this,updateText("Não foi possível salvar a categoria.","Unable to save category."),Toast.LENGTH_LONG).show();}
+        }));dialog.show();
+    }
+    private void confirmCategoryRemoval(String id,Runnable after){
+        if(categoryBusy)return;
+        if(categoryLinkCount(id)>0){Toast.makeText(this,updateText("Categoria vinculada a tarefas ou objetivos. Remoção indisponível.","Category linked to tasks or goals. Removal unavailable."),Toast.LENGTH_LONG).show();return;}
+        new AlertDialog.Builder(this).setTitle(updateText("Excluir categoria?","Delete category?")).setMessage(categoryLabel(id))
+            .setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Excluir"),(d,w)->{
+                try{
+                    boolean linked=false;for(MobileData.Entity e:database.snapshot())if(!e.deleted()&&(MobileData.TASK.equals(e.type)||MobileData.GOAL.equals(e.type))&&id.equals(e.field("category")))linked=true;
+                    categoryCatalog().remove(id,linked);
+                    if(id.equals(taskCategory))taskCategory="";
+                    after.run();refreshKeepScroll();
+                }catch(java.io.IOException|RuntimeException error){Toast.makeText(this,updateText("Categoria preservada. Não foi possível excluir.","Category preserved. Could not delete."),Toast.LENGTH_LONG).show();}
+            }).show();
+    }
+    private void tasks(){
+        if(goalDetailId!=null&&storageOk){goalDetails();return;}
+        if(!storageOk){storageError();return;}
+        content.addView(ui.segments(new String[]{tr("Tarefas"),tr("Objetivos")},showGoals?1:0,isEnglishUi(),index->{if(showGoals==(index==1))return;showGoals=index==1;render();scroll.scrollTo(0,0);}));spacer(content,MobileDesign.GAP_LG);
+        if(showGoals){goalList();return;}
+        taskList();
+    }
+    private String taskStatusLabel(int status){
+        return status==0?updateText("Todas","All"):tr(MobilePlanning.STATUSES[status]);
+    }
+    private void taskList(){
+        LocalDate today=stats.today;
+        if(!taskCategory.isEmpty())taskCategory=categoryCatalog().resolve(taskCategory);
+        if(!categoryIds().contains(taskCategory))taskCategory="";
+        LinearLayout toolbar=new LinearLayout(this);toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView add=action(tr("+ Nova tarefa"),true,this::quickTask);toolbar.addView(add,new LinearLayout.LayoutParams(0,-2,1));
+        int extra=(taskStatus!=1?1:0)+(!taskQuery.isEmpty()?1:0)+(!taskCategory.isEmpty()?1:0)+(!taskPriority.isEmpty()?1:0);
+        TextView filters=action(updateText("Filtros","Filters")+(extra>0?" · "+extra:""),false,this::taskFiltersDialog);
+        LinearLayout.LayoutParams fp=new LinearLayout.LayoutParams(-2,-2);fp.setMarginStart(dp(8));toolbar.addView(filters,fp);
+        LinearLayout calendar=column();calendar.setGravity(Gravity.CENTER);calendar.setBackground(ripple(selectedDate==null?palette.bar:palette.selected,MobileDesign.CONTROL_RADIUS,0));
+        calendar.addView(icon(resourceId("drawable","ff_calendar"),22,selectedDate==null?palette.text:palette.accent));
+        calendar.setFocusable(true);calendar.setContentDescription(updateText("Calendário de tarefas","Task calendar"));calendar.setOnClickListener(v->taskCalendarDialog());
+        LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(dp(48),dp(48));cp.setMarginStart(dp(8));toolbar.addView(calendar,cp);content.addView(toolbar);
+        spacer(content,MobileDesign.GAP_MD);
+        List<MobileData.Entity> matching=MobilePlanning.tasks(records,taskQuery,taskStatus,taskCategory,taskPriority,selectedDate,today,this::categoryLabel,categoryCatalog()::resolve);
+        LinearLayout summary=new LinearLayout(this);summary.setGravity(Gravity.CENTER_VERTICAL);
+        String label=taskStatusLabel(taskStatus)+" · "+matching.size();
+        TextView count=text(label,14,palette.muted,true);summary.addView(count,new LinearLayout.LayoutParams(0,-2,1));
+        if(selectedDate!=null){TextView date=action(selectedDate.format(DateTimeFormatter.ofPattern(isEnglishUi()?"MM/dd/yyyy":"dd/MM/yyyy",uiLocale()))+"  ×",false,()->{selectedDate=null;taskListLimit=60;refreshKeepScroll();});date.setTextColor(palette.accent);date.setContentDescription(updateText("Remover filtro de data: ","Clear date filter: ")+goalDate(selectedDate));summary.addView(date);}
+        content.addView(summary);
+        List<String> active=new ArrayList<>();
+        if(!taskQuery.isEmpty())active.add(updateText("Busca: ","Search: ")+taskQuery);
+        if(!taskCategory.isEmpty())active.add(categoryLabel(taskCategory));
+        if(!taskPriority.isEmpty())active.add(tr(MobilePlanning.priorityLabel(taskPriority)));
+        if(!active.isEmpty()){TextView caption=text(String.join(" · ",active),12,palette.muted,false);caption.setMaxLines(2);caption.setEllipsize(android.text.TextUtils.TruncateAt.END);content.addView(caption);}
+        spacer(content,MobileDesign.GAP_MD);
+        if(matching.isEmpty()){
+            LinearLayout empty=card();
+            empty.addView(text(taskStatus==1&&extra==0&&selectedDate==null?updateText("Nenhuma tarefa pendente","No pending tasks"):tr("Nenhuma tarefa encontrada"),17,palette.text,true));
+            if(extra>0||selectedDate!=null){spacer(empty,8);empty.addView(action(updateText("Limpar filtros","Clear filters"),false,()->{resetTaskFilters();refreshKeepScroll();}));}
+            addCard(empty);return;
+        }
+        Map<MobileTaskGroups.Group,List<MobileData.Entity>> sections=MobileTaskGroups.partition(matching,today);
+        int remaining=taskListLimit;
+        for(Map.Entry<MobileTaskGroups.Group,List<MobileData.Entity>> part:sections.entrySet()){
+            if(remaining<=0)break;
+            List<MobileData.Entity> rows=part.getValue();
+            String title=taskGroupLabel(part.getKey());
+            int color=part.getKey()==MobileTaskGroups.Group.OVERDUE?(light?0xffad2828:0xffff8585):palette.muted;
+            TextView header=text(title+" · "+rows.size(),14,color,true);header.setPadding(dp(4),0,0,dp(8));content.addView(header);
+            LinearLayout group=card();group.setPadding(dp(4),dp(2),dp(4),dp(2));
+            int shown=Math.min(remaining,rows.size());
+            for(int i=0;i<shown;i++){if(i>0)analyticsDivider(group);group.addView(taskCompactRow(rows.get(i),today));}
+            remaining-=shown;addCard(group);
+        }
+        if(matching.size()>taskListLimit)content.addView(action(updateText("Mostrar mais","Show more")+" ("+(matching.size()-taskListLimit)+")",false,()->{taskListLimit+=60;refreshKeepScroll();}));
+    }
+    private String taskGroupLabel(MobileTaskGroups.Group group){
+        switch(group){
+            case OVERDUE:return updateText("Atrasadas","Overdue");
+            case TODAY:return updateText("Hoje","Today");
+            case UPCOMING:return updateText("Próximas","Upcoming");
+            case UNDATED:return tr("Sem prazo");
+            default:return updateText("Concluídas","Completed");
+        }
+    }
+    private LinearLayout taskCompactRow(MobileData.Entity e,LocalDate today){
+        boolean done=MobilePlanning.done(e),late=MobilePlanning.overdue(e,today);
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setMinimumHeight(dp(60));row.setPadding(0,dp(4),0,dp(4));
+        // A task is a focus item, not an independently completable checklist entry.
+        boolean canFocus=!done&&activeFocus==null&&MobilePlanningCalendar.focusEligible(e,records);
+        TextView mark=text(done?"✓":canFocus?"▶":"•",19,done?(light?0xff197047:0xff80dca6):canFocus?palette.accent:palette.muted,true);
+        mark.setGravity(Gravity.CENTER);
+        if(canFocus){mark.setBackground(ripple(Color.TRANSPARENT,9,0));mark.setFocusable(true);mark.setContentDescription(updateText("Iniciar foco: ","Start focus: ")+e.field("title"));mark.setOnClickListener(v->playPlannedTask(e.id));}
+        else{mark.setContentDescription(done?updateText("Concluída","Completed"):updateText("Pendente","Pending"));mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);}
+        row.addView(mark,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        LinearLayout words=column();words.setPadding(0,dp(6),0,dp(6));words.setMinimumHeight(dp(48));words.setGravity(Gravity.CENTER_VERTICAL);
+        words.setBackground(ripple(Color.TRANSPARENT,8,0));
+        TextView title=text(e.field("title"),16,done?palette.muted:palette.text,true);title.setMaxLines(2);title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        if(done)title.setPaintFlags(title.getPaintFlags()|android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);words.addView(title);
+        List<String> details=new ArrayList<>();
+        if(!e.field("due").isEmpty()&&!today.toString().equals(e.field("due")))details.add(goalDate(LocalDate.parse(e.field("due"))));
+        String category=categoryLabel(e.field("category"));
+        if(!MobileCategories.NONE.equals(categoryCatalog().resolve(e.field("category"))))details.add(category);
+        if("ALTA".equals(e.field("priority")))details.add(updateText("Alta prioridade","High priority"));
+        if(!details.isEmpty()){TextView meta=text(String.join(" · ",details),12,late?(light?0xffad2828:0xffff8585):palette.muted,false);meta.setMaxLines(2);meta.setEllipsize(android.text.TextUtils.TruncateAt.END);words.addView(meta);}
+        words.setContentDescription(updateText("Editar tarefa: ","Edit task: ")+e.field("title"));words.setFocusable(true);words.setOnClickListener(v->editor(false,e));
+        row.addView(words,new LinearLayout.LayoutParams(0,-2,1));
+        TextView menu=action("⋯",false,()->{});menu.setBackground(ripple(Color.TRANSPARENT,9,0));menu.setPadding(0,0,0,0);menu.setTextSize(23);
+        menu.setContentDescription(updateText("Opções: ","Options: ")+e.field("title"));
+        menu.setOnClickListener(v->{
+            android.widget.PopupMenu popup=new android.widget.PopupMenu(this,menu);
+            popup.getMenu().add(0,1,0,tr("Editar"));
+            if(activeFocus==null&&MobilePlanningCalendar.focusEligible(e,records))popup.getMenu().add(0,2,1,updateText("Iniciar foco","Start focus"));
+            popup.getMenu().add(0,3,2,tr("Excluir"));
+            popup.setOnMenuItemClickListener(item->{if(item.getItemId()==1)editor(false,e);else if(item.getItemId()==2)playPlannedTask(e.id);else if(item.getItemId()==3)deleteRecord(e);return true;});popup.show();
+        });row.addView(menu,new LinearLayout.LayoutParams(dp(48),dp(48)));return row;
+    }
+    private void resetTaskFilters(){
+        taskStatus=1;taskQuery="";taskCategory="";taskPriority="";selectedDate=null;taskListLimit=60;
+    }
+    private void taskFiltersDialog(){
+        LinearLayout form=dialogFields();
+        EditText query=taskEditorField(form,updateText("Buscar","Search"),updateText("Título, descrição, categoria ou objetivo","Title, description, category or goal"),taskQuery,160,false);
+        List<String> statuses=new ArrayList<>();for(int i=0;i<4;i++)statuses.add(taskStatusLabel(i));
+        android.widget.Spinner status=dropdown(form,updateText("Estado","Status"),statuses,taskStatus);
+        List<String> cats=new ArrayList<>();cats.add("Todas as categorias");cats.addAll(categoryIds());
+        android.widget.Spinner category=categoryDropdown(form,"Categoria",cats,taskCategory.isEmpty()?0:Math.max(0,cats.indexOf(taskCategory)));
+        List<String> priorities=java.util.Arrays.asList(updateText("Todas as prioridades","All priorities"),updateText("Baixa","Low"),updateText("Normal","Normal"),updateText("Alta","High"));
+        int priorityIndex=taskPriority.isEmpty()?0:java.util.Arrays.asList(MobilePlanning.PRIORITIES).indexOf(taskPriority)+1;
+        android.widget.Spinner priority=dropdown(form,tr("Prioridade"),priorities,Math.max(0,priorityIndex));
+        final AlertDialog[] dialog={null};
+        form.addView(ui.detailRow(updateText("Gerenciar categorias","Manage categories"),"",0,palette.muted,()->{dialog[0].dismiss();manageCategories();}));
+        dialog[0]=new AlertDialog.Builder(this).setTitle(updateText("Filtros de tarefas","Task filters")).setView(dialogScroll(form))
+            .setNegativeButton(tr("Cancelar"),null).setNeutralButton(updateText("Limpar","Clear"),(d,w)->{resetTaskFilters();refreshKeepScroll();})
+            .setPositiveButton(updateText("Aplicar","Apply"),(d,w)->{
+                taskQuery=query.getText().toString().trim();taskStatus=Math.max(0,status.getSelectedItemPosition());
+                int ci=category.getSelectedItemPosition(),pi=priority.getSelectedItemPosition();
+                taskCategory=ci<=0?"":cats.get(ci);taskPriority=pi<=0?"":MobilePlanning.PRIORITIES[pi-1];taskListLimit=60;refreshKeepScroll();scroll.post(()->scroll.scrollTo(0,0));
+            }).create();
+        dialog[0].show();styleTaskDialog(dialog[0]);
+        if(dialog[0].getWindow()!=null)dialog[0].getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        form.setFocusableInTouchMode(true);form.requestFocus();
+    }
+    private void styleTaskDialog(AlertDialog dialog){
+        if(dialog.getWindow()!=null)dialog.getWindow().setBackgroundDrawable(shape(palette.panel,MobileDesign.SURFACE_RADIUS,0));
+        for(int id:new int[]{AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE,AlertDialog.BUTTON_NEUTRAL})if(dialog.getButton(id)!=null)dialog.getButton(id).setTextColor(palette.accent);
+    }
+    private void taskCalendarDialog(){
+        LinearLayout form=dialogFields();
+        final AlertDialog[] dialog={null};
+        java.time.YearMonth[] month={selectedDate==null?calendarMonth:java.time.YearMonth.from(selectedDate)};
+        Runnable[] rebuild={null};
+        java.util.function.Consumer<LocalDate> select=date->{selectedDate=date;if(date!=null)calendarMonth=java.time.YearMonth.from(date);else calendarMonth=month[0];taskListLimit=60;dialog[0].dismiss();refreshKeepScroll();scroll.post(()->scroll.scrollTo(0,0));};
+        rebuild[0]=()->{
+            form.removeAllViews();
+            LinearLayout months=new LinearLayout(this);months.setGravity(Gravity.CENTER_VERTICAL);
+            TextView prev=analyticsArrow("‹",()->{month[0]=month[0].minusMonths(1);rebuild[0].run();});prev.setContentDescription(updateText("Mês anterior","Previous month"));months.addView(prev,new LinearLayout.LayoutParams(dp(48),dp(44)));
+            TextView name=text(month[0].format(DateTimeFormatter.ofPattern("MMMM yyyy",uiLocale())),15,palette.text,true);name.setGravity(Gravity.CENTER);months.addView(name,new LinearLayout.LayoutParams(0,-2,1));
+            TextView next=analyticsArrow("›",()->{month[0]=month[0].plusMonths(1);rebuild[0].run();});next.setContentDescription(updateText("Próximo mês","Next month"));months.addView(next,new LinearLayout.LayoutParams(dp(48),dp(44)));form.addView(months);spacer(form,8);
+            LocalDate today=stats.today;MobilePlanningCalendar index=new MobilePlanningCalendar(records,month[0],today,categoryCatalog()::resolve);
+            LinearLayout weekdays=new LinearLayout(this);
+            for(String day:isEnglishUi()?new String[]{"Sun","Mon","Tue","Wed","Thu","Fri","Sat"}:new String[]{"Dom","Seg","Ter","Qua","Qui","Sex","Sáb"}){TextView v=text(day,10,palette.muted,true);v.setGravity(Gravity.CENTER);weekdays.addView(v,new LinearLayout.LayoutParams(0,-2,1));}
+            form.addView(weekdays);spacer(form,4);
+            for(int w=0;w<6;w++){
+                LinearLayout week=new LinearLayout(this);boolean populated=false;
+                for(int i=0;i<7;i++){
+                    LocalDate date=index.cells.get(w*7+i);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(46),1);lp.setMargins(dp(1),dp(1),dp(1),dp(1));
+                    if(date==null){week.addView(new View(this),lp);continue;}populated=true;
+                    MobilePlanningCalendar.Day day=index.day(date);boolean chosen=date.equals(selectedDate);
+                    LinearLayout cell=column();cell.setGravity(Gravity.CENTER);cell.setBackground(ripple(chosen?palette.selected:palette.panel,8,date.equals(today)?palette.accent:0));
+                    TextView number=text(Integer.toString(date.getDayOfMonth()),14,chosen?palette.accent:palette.text,true);number.setGravity(Gravity.CENTER);cell.addView(number);
+                    TextView marker=text(day.pending>0?(day.pending>99?"99+":Integer.toString(day.pending)):day.completed>0?"✓":"",10,day.overdue>0?(light?0xffad2828:0xffff8585):palette.accent,false);marker.setGravity(Gravity.CENTER);cell.addView(marker);
+                    cell.setContentDescription(goalDate(date)+" · "+day.pending+updateText(" pendentes · "," pending · ")+day.completed+updateText(" concluídas"," completed"));cell.setSelected(chosen);cell.setFocusable(true);cell.setOnClickListener(v->select.accept(date));week.addView(cell,lp);
+                }
+                if(populated)form.addView(week);
+            }
+            spacer(form,6);form.addView(text(updateText("Números: tarefas pendentes · ✓ concluídas","Numbers: pending tasks · ✓ completed"),12,palette.muted,false));spacer(form,8);
+            form.addView(action(tr("Hoje"),false,()->select.accept(today)));
+        };
+        rebuild[0].run();
+        dialog[0]=new AlertDialog.Builder(this).setTitle(tr("Calendário")).setView(dialogScroll(form))
+            .setNegativeButton(tr("Fechar"),null).setPositiveButton(tr("Todos os dias"),(d,w)->{selectedDate=null;calendarMonth=month[0];taskListLimit=60;refreshKeepScroll();}).create();
+        dialog[0].show();styleTaskDialog(dialog[0]);
+    }
+    private void quickTask(){quickTask(null);}
+    private void quickTask(MobileData.Entity goal){
+        MobileTaskDraft draft=new MobileTaskDraft(null,goal==null?selectedDate:null);
+        if(goal!=null){draft.goal=goal.id;draft.category=goal.field("category");}
+        LinearLayout form=dialogFields();
+        EditText title=taskEditorField(form,tr("Título"),updateText("O que precisa fazer?","What do you need to do?"),"",120,false);
+        TextView due=action("",false,()->{});Runnable update=()->due.setText(draft.due==null?tr("Sem prazo"):goalDate(draft.due));update.run();
+        due.setOnClickListener(v->{LocalDate d=draft.due==null?stats.today:draft.due;new android.app.DatePickerDialog(this,(p,y,m,day)->{draft.due=LocalDate.of(y,m+1,day);update.run();},d.getYear(),d.getMonthValue()-1,d.getDayOfMonth()).show();});
+        LinearLayout dateRow=new LinearLayout(this);dateRow.setGravity(Gravity.CENTER_VERTICAL);dateRow.addView(due,new LinearLayout.LayoutParams(0,-2,1));
+        TextView clear=action("×",false,()->{draft.due=null;update.run();});clear.setContentDescription(updateText("Remover prazo","Remove due date"));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(48),-2);lp.setMarginStart(dp(8));dateRow.addView(clear,lp);form.addView(dateRow);spacer(form,8);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(updateText("Nova tarefa","New task")).setView(dialogScroll(form))
+            .setNegativeButton(tr("Cancelar"),null).setNeutralButton(updateText("Mais opções","More options"),(d,w)->{draft.title=title.getText().toString();taskEditor(null,draft);})
+            .setPositiveButton(tr("Salvar"),null).create();
+        dialog.show();styleTaskDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            draft.title=title.getText().toString();if(!draft.validTitle()){title.setError(updateText("Informe um título.","Enter a title."));return;}
+            try{database.create(MobileData.TASK,draft.fields());}catch(RuntimeException ex){title.setError(updateText("Não foi possível salvar. Tente novamente.","Could not save. Try again."));return;}
+            if(goal==null){if(selectedDate!=null)selectedDate=draft.due;taskStatus=1;taskQuery="";taskCategory="";taskPriority="";taskListLimit=60;
+                if(draft.due!=null)calendarMonth=java.time.YearMonth.from(draft.due);}
+            dialog.dismiss();refreshKeepScroll();kickSync();
+        });
+        title.requestFocus();if(dialog.getWindow()!=null)dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE|android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
     }
     private String dateLabel(String date){return date.isEmpty()?"Sem prazo":LocalDate.parse(date).format(DateTimeFormatter.ofPattern("dd/MM/yyyy",PT));}
-    private void taskCard(MobileData.Entity e){
-        LinearLayout c=card();boolean done=MobilePlanning.done(e),late=MobilePlanning.overdue(e,LocalDate.now());int priorityColor="ALTA".equals(e.field("priority"))?(light?0xffad2828:0xffff8585):"BAIXA".equals(e.field("priority"))?(light?0xff197047:0xff80dca6):(light?0xff8b5b00:0xffffce77);
-        View line=new View(this);line.setBackground(shape(priorityColor,3,0));c.addView(line,new LinearLayout.LayoutParams(-1,dp(3)));spacer(c,8);TextView title=text(e.field("title"),17,palette.text,true);if(done)title.setPaintFlags(title.getPaintFlags()|android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);c.addView(title);spacer(c,5);c.addView(text((done?"Concluída":late?"Atrasada":"Pendente")+" · "+MobilePlanning.priorityLabel(e.field("priority")),13,priorityColor,true));if(!e.field("description").isEmpty()){spacer(c,6);c.addView(text(e.field("description"),14,palette.text,false));}spacer(c,6);c.addView(text(e.field("category")+" · "+MobilePlanning.goalName(records,e.field("goal"))+"\n"+dateLabel(e.field("due")),13,palette.muted,false));spacer(c,10);
-        c.addView(action(done?"Reabrir tarefa":"Concluir tarefa",!done,()->toggleField(e,"done",!done)));spacer(c,6);LinearLayout r=new LinearLayout(this);choice(r,tr("Editar"),false,()->editor(false,e));choice(r,tr("Excluir"),false,()->deleteRecord(e));c.addView(r);addCard(c);
+    private void goalList(){
+        if(!goalCategory.isEmpty())goalCategory=categoryCatalog().resolve(goalCategory);
+        if(!categoryIds().contains(goalCategory))goalCategory="";
+        LinearLayout toolbar=new LinearLayout(this);toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.addView(action(tr("+ Novo objetivo"),true,this::quickGoal),new LinearLayout.LayoutParams(0,-2,1));
+        int extra=(showArchived?1:0)+(!goalQuery.isEmpty()?1:0)+(!goalCategory.isEmpty()?1:0);
+        LinearLayout.LayoutParams fp=new LinearLayout.LayoutParams(-2,-2);fp.setMarginStart(dp(8));
+        toolbar.addView(action(updateText("Filtros","Filters")+(extra>0?" · "+extra:""),false,this::goalFiltersDialog),fp);content.addView(toolbar);spacer(content,MobileDesign.GAP_MD);
+        List<MobileData.Entity> filtered=MobileGoalDraft.filter(records,goalQuery,goalCategory,this::categoryLabel,categoryCatalog()::resolve);
+        MobileGoalList list=new MobileGoalList(filtered,MobileHistory.sessions(records),stats.today,ZoneId.systemDefault());
+        // Archived goals are deliberately available on demand rather than a second row of tabs.
+        List<MobileData.Entity> visible=list.visible(showArchived);
+        TextView count=text((showArchived?tr("Arquivados"):tr("Ativos"))+" · "+visible.size(),14,palette.muted,true);count.setPadding(dp(2),0,0,0);content.addView(count);
+        List<String> labels=new ArrayList<>();if(!goalQuery.isEmpty())labels.add(updateText("Busca: ","Search: ")+goalQuery);if(!goalCategory.isEmpty())labels.add(categoryLabel(goalCategory));
+        if(!labels.isEmpty()){TextView hint=text(String.join(" · ",labels),12,palette.muted,false);hint.setMaxLines(2);hint.setEllipsize(android.text.TextUtils.TruncateAt.END);content.addView(hint);}
+        spacer(content,8);
+        if(visible.isEmpty()){
+            LinearLayout empty=card();empty.addView(text(extra==0?updateText("Nenhum objetivo ativo","No active goals"):tr("Nenhum objetivo encontrado"),16,palette.text,true));
+            if(extra>0){spacer(empty,8);empty.addView(action(updateText("Limpar filtros","Clear filters"),false,()->{resetGoalFilters();refreshKeepScroll();}));}
+            addCard(empty);return;
+        }
+        int shown=Math.min(goalListLimit,visible.size());
+        for(int i=0;i<shown;i++){MobileData.Entity goal=visible.get(i);addCard(goalCompactCard(goal,showArchived?null:list.progress(goal)));}
+        if(shown<visible.size())content.addView(action(updateText("Mostrar mais","Show more")+" ("+(visible.size()-shown)+")",false,()->{goalListLimit+=40;refreshKeepScroll();}));
     }
-    private void goalCard(MobileData.Entity e){LinearLayout c=card();c.addView(text(e.field("name"),18,palette.text,true));spacer(c,6);c.addView(text(e.field("category")+" · "+MobilePlanning.periodLabel(e.field("period")),13,palette.muted,false));spacer(c,6);c.addView(text("Meta: "+e.field("target")+" pomodoros",16,palette.accent,true));if(!e.field("description").isEmpty()){spacer(c,6);c.addView(text(e.field("description"),14,palette.text,false));}spacer(c,10);c.addView(action(MobilePlanning.archived(e)?"Reativar objetivo":"Arquivar objetivo",false,()->toggleField(e,"archived",!MobilePlanning.archived(e))));spacer(c,6);LinearLayout r=new LinearLayout(this);choice(r,tr("Editar"),false,()->editor(true,e));choice(r,tr("Excluir"),false,()->deleteRecord(e));c.addView(r);addCard(c);}
-    private void toggleField(MobileData.Entity e,String key,boolean value){try{Map<String,String> m=new TreeMap<>(e.fields);m.put(key,Boolean.toString(value));database.write(e.type,e.id,e.version,m);refreshKeepScroll();kickSync();}catch(RuntimeException ex){saveError();}}
+    private void resetGoalFilters(){goalQuery="";goalCategory="";showArchived=false;goalListLimit=40;}
+    private void goalFiltersDialog(){
+        LinearLayout form=dialogFields();
+        EditText query=taskEditorField(form,updateText("Buscar","Search"),updateText("Nome, descrição ou categoria","Name, description or category"),goalQuery,160,false);
+        android.widget.Spinner status=dropdown(form,updateText("Estado","Status"),java.util.Arrays.asList(tr("Ativos"),tr("Arquivados")),showArchived?1:0);
+        List<String> cats=new ArrayList<>();cats.add("Todas as categorias");cats.addAll(categoryIds());
+        android.widget.Spinner category=categoryDropdown(form,"Categoria",cats,goalCategory.isEmpty()?0:Math.max(0,cats.indexOf(goalCategory)));
+        final AlertDialog[] dialog={null};
+        form.addView(ui.detailRow(updateText("Gerenciar categorias","Manage categories"),"",0,palette.muted,()->{dialog[0].dismiss();manageCategories();}));
+        dialog[0]=new AlertDialog.Builder(this).setTitle(updateText("Filtros de objetivos","Goal filters")).setView(dialogScroll(form))
+            .setNegativeButton(tr("Cancelar"),null).setNeutralButton(updateText("Limpar","Clear"),(d,w)->{resetGoalFilters();refreshKeepScroll();})
+            .setPositiveButton(updateText("Aplicar","Apply"),(d,w)->{goalQuery=query.getText().toString().trim();showArchived=status.getSelectedItemPosition()==1;int i=category.getSelectedItemPosition();goalCategory=i<=0?"":cats.get(i);goalListLimit=40;refreshKeepScroll();scroll.post(()->scroll.scrollTo(0,0));}).create();
+        dialog[0].show();styleTaskDialog(dialog[0]);form.setFocusableInTouchMode(true);form.requestFocus();
+        if(dialog[0].getWindow()!=null)dialog[0].getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+    }
+    private TextView goalMenu(MobileData.Entity e){
+        boolean archived=MobilePlanning.archived(e);
+        TextView menu=action("⋯",false,()->{});menu.setTextSize(23);menu.setPadding(0,0,0,0);menu.setBackground(ripple(Color.TRANSPARENT,9,0));
+        menu.setContentDescription(updateText("Opções: ","Options: ")+e.field("name"));
+        menu.setOnClickListener(v->{android.widget.PopupMenu popup=new android.widget.PopupMenu(this,menu);
+            popup.getMenu().add(0,1,0,tr("Editar"));popup.getMenu().add(0,2,1,archived?updateText("Reativar","Restore"):tr("Arquivar"));popup.getMenu().add(0,3,2,tr("Excluir"));
+            popup.setOnMenuItemClickListener(item->{if(item.getItemId()==1)editor(true,e);else if(item.getItemId()==2)toggleGoalArchive(e,!archived);else if(item.getItemId()==3)deleteRecord(e);return true;});popup.show();});return menu;
+    }
+    private LinearLayout goalCompactCard(MobileData.Entity e,MobileHistory.GoalProgress p){
+        boolean archived=MobilePlanning.archived(e);
+        LinearLayout c=card();c.setPadding(dp(14),dp(8),dp(10),dp(12));
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout summary=column();summary.setPadding(0,dp(6),0,dp(2));summary.setBackground(ripple(Color.TRANSPARENT,8,0));
+        summary.addView(categoryRow(e.field("category"),categoryLabel(e.field("category"))+(archived?"":" · "+tr(MobilePlanning.periodLabel(e.field("period")))),12));spacer(summary,4);
+        TextView title=text(e.field("name"),18,palette.text,true);title.setMaxLines(2);title.setEllipsize(android.text.TextUtils.TruncateAt.END);summary.addView(title);
+        summary.setFocusable(true);summary.setContentDescription(updateText("Ver objetivo: ","View goal: ")+e.field("name"));summary.setOnClickListener(v->openGoalDetails(e.id));
+        row.addView(summary,new LinearLayout.LayoutParams(0,-2,1));row.addView(goalMenu(e),new LinearLayout.LayoutParams(dp(48),dp(48)));c.addView(row);spacer(c,8);
+        LinearLayout body=column();body.setPadding(0,0,dp(4),dp(3));body.setBackground(ripple(Color.TRANSPARENT,8,0));body.setOnClickListener(v->openGoalDetails(e.id));body.setFocusable(true);
+        if(archived){body.addView(text(updateText("Arquivado","Archived")+" · "+tr(MobilePlanning.periodLabel(e.field("period"))),13,palette.muted,false));}
+        else if(p!=null){
+            LinearLayout values=new LinearLayout(this);values.setGravity(Gravity.CENTER_VERTICAL);
+            values.addView(metricValue(p.count+" / "+p.target+" pomodoros",16),new LinearLayout.LayoutParams(0,-2,1));
+            if(p.count>=p.target)values.addView(text(updateText("Atingida","Achieved"),12,light?0xff197047:0xff80dca6,true));body.addView(values);
+            spacer(body,8);progressBar(body,p.count,p.target);
+        }else body.addView(text(updateText("Sem meta vigente","No current target"),13,palette.muted,false));
+        body.setContentDescription(updateText("Detalhes de ","Details for ")+e.field("name")+(p==null?"":": "+p.count+" / "+p.target+" pomodoros"));
+        c.addView(body);return c;
+    }
+    private void openGoalDetails(String id){
+        goalListScroll=scroll.getScrollY();goalDetailId=id;goalDetailTab=0;goalDetailReference=stats.today;goalDetailTaskLimit=40;goalDetailSessionLimit=20;
+        showGoals=true;render();scroll.scrollTo(0,0);
+    }
+    private void closeGoalDetails(){goalDetailId=null;goalDetailTab=0;showGoals=true;render();scroll.post(()->scroll.scrollTo(0,goalListScroll));}
+    private void goalDetailPage(int tab){goalDetailTab=tab;render();scroll.scrollTo(0,0);}
+    private void goalBack(){if(goalDetailTab!=0)goalDetailPage(0);else closeGoalDetails();}
+    private void goalDetails(){
+        MobileData.Entity goal=null;for(MobileData.Entity e:records)if(!e.deleted()&&MobileData.GOAL.equals(e.type)&&e.id.equals(goalDetailId)){goal=e;break;}
+        if(goal==null){content.addView(text(updateText("O objetivo foi removido ou não está disponível.","The goal has been removed or is unavailable."),14,palette.muted,false));spacer(content,12);content.addView(action(tr("Voltar"),false,this::closeGoalDetails));return;}
+        MobileGoalDetails details=new MobileGoalDetails(goal,records,MobileHistory.sessions(records),stats.today,ZoneId.systemDefault());
+        LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back=action(goalDetailTab==0?updateText("‹ Objetivos","‹ Goals"):updateText("‹ Resumo do objetivo","‹ Goal summary"),false,this::goalBack);
+        back.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);back.setTextColor(palette.muted);back.setBackground(ripple(Color.TRANSPARENT,8,0));back.setPadding(0,0,0,0);top.addView(back,new LinearLayout.LayoutParams(0,-2,1));
+        if(goalDetailTab==0)top.addView(goalMenu(goal),new LinearLayout.LayoutParams(dp(48),dp(48)));content.addView(top);
+        if(goalDetailTab!=0){
+            content.addView(text(goalDetailTab==1?updateText("Tarefas vinculadas","Linked tasks"):updateText("Histórico do objetivo","Goal history"),22,palette.text,true));
+            content.addView(text(goal.field("name"),13,palette.muted,false));spacer(content,MobileDesign.GAP_LG);
+            if(goalDetailTab==1)goalDetailTasks(details);else goalDetailHistory(details);return;
+        }
+        content.addView(categoryRow(goal.field("category"),categoryLabel(goal.field("category"))+(MobilePlanning.archived(goal)?" · "+updateText("Arquivado","Archived"):""),13));spacer(content,6);
+        content.addView(text(goal.field("name"),24,palette.text,true));
+        if(!goal.field("description").isEmpty()){TextView desc=text(goal.field("description"),14,palette.muted,false);desc.setMaxLines(3);desc.setEllipsize(android.text.TextUtils.TruncateAt.END);desc.setOnClickListener(v->{LinearLayout form=dialogFields();form.addView(text(details.goal.field("description"),15,palette.text,false));analyticsDialog(updateText("Descrição","Description"),form);});desc.setFocusable(true);desc.setContentDescription(updateText("Ver descrição completa","View full description"));spacer(content,6);content.addView(desc);}
+        spacer(content,MobileDesign.GAP_LG);goalDetailOverview(details);
+    }
+    private void goalDetailOverview(MobileGoalDetails details){
+        MobileHistory.GoalProgress p=details.current;LinearLayout card=card();
+        card.addView(text(updateText("Meta do período","Period target"),18,palette.text,true));spacer(card,6);
+        if(p==null)card.addView(text(updateText("Sem meta vigente","No current target"),14,palette.muted,false));
+        else{
+            MobileGoalDetails.Revision revision=details.revisionAt(details.today);
+            card.addView(text(tr(MobilePlanning.periodLabel(revision.period))+" · "+analyticsDates(p.from,p.until),12,palette.muted,false));spacer(card,12);
+            LinearLayout metrics=new LinearLayout(this);metrics.setGravity(Gravity.BOTTOM);
+            LinearLayout count=column();count.addView(metricValue(p.count+" / "+p.target,32),new LinearLayout.LayoutParams(-1,-2));count.addView(text("Pomodoros",13,palette.muted,false));metrics.addView(count,new LinearLayout.LayoutParams(0,-2,1.3f));
+            LinearLayout time=column();time.addView(metricValue(duration(p.minutes),25),new LinearLayout.LayoutParams(-1,-2));time.addView(text(updateText("Tempo investido","Focus time"),13,palette.muted,false));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);lp.setMarginStart(dp(10));metrics.addView(time,lp);card.addView(metrics);
+            spacer(card,12);progressBar(card,p.count,p.target);spacer(card,6);
+            card.addView(text(p.count>=p.target?updateText("Meta atingida","Target achieved"):updateText("Faltam ","Remaining: ")+(p.target-p.count)+" pomodoros",13,p.count>=p.target?(light?0xff197047:0xff80dca6):palette.muted,true));
+        }
+        if(!MobilePlanning.archived(details.goal)&&activeFocus==null){spacer(card,12);card.addView(action(updateText("Abrir foco","Open focus"),true,()->openGoalFocus(details.goal.id)));}
+        addCard(card);
+        LinearLayout links=card();
+        links.addView(ui.detailRow(updateText("Tarefas vinculadas","Linked tasks"),details.doneTasks+"/"+details.tasks.size(),resourceId("drawable","ff_tasks"),palette.text,()->goalDetailPage(1)));
+        analyticsDivider(links);
+        links.addView(ui.detailRow(updateText("Sessões e metas anteriores","Sessions and past targets"),"",resourceId("drawable","ff_history"),palette.muted,()->goalDetailPage(2)));
+        addCard(links);
+    }
+    private void goalDetailTasks(MobileGoalDetails details){
+        LinearLayout summary=card();
+        summary.addView(text(details.doneTasks+" / "+details.tasks.size()+updateText(" concluídas"," completed"),15,palette.text,true));spacer(summary,8);progressBar(summary,details.doneTasks,details.tasks.size());
+        if(!MobilePlanning.archived(details.goal)){spacer(summary,12);summary.addView(action(tr("+ Nova tarefa"),true,()->quickTask(details.goal)));}
+        addCard(summary);
+        if(details.tasks.isEmpty()){content.addView(text(updateText("Nenhuma tarefa vinculada.","No linked tasks."),14,palette.muted,false));return;}
+        int remaining=goalDetailTaskLimit;
+        for(Map.Entry<MobileTaskGroups.Group,List<MobileData.Entity>> part:MobileTaskGroups.partition(details.tasks,details.today).entrySet()){
+            if(remaining<=0)break;
+            TextView title=text(taskGroupLabel(part.getKey())+" · "+part.getValue().size(),14,palette.muted,true);title.setPadding(dp(4),0,0,dp(8));content.addView(title);
+            LinearLayout group=card();group.setPadding(dp(4),dp(2),dp(4),dp(2));int shown=Math.min(remaining,part.getValue().size());
+            for(int i=0;i<shown;i++){if(i>0)analyticsDivider(group);group.addView(taskCompactRow(part.getValue().get(i),details.today));}
+            remaining-=shown;addCard(group);
+        }
+        if(details.tasks.size()>goalDetailTaskLimit)content.addView(action(updateText("Mostrar mais tarefas","Show more tasks"),false,()->{goalDetailTaskLimit+=40;refreshKeepScroll();}));
+    }
+    private void goalDetailHistory(MobileGoalDetails details){
+        if(goalDetailReference==null||goalDetailReference.isAfter(details.today))goalDetailReference=details.today;
+        LinearLayout summary=card();summary.addView(text(updateText("Histórico de foco","Focus history"),17,palette.text,true));spacer(summary,8);
+        LinearLayout totals=new LinearLayout(this);LinearLayout time=column();time.addView(metricValue(duration(details.totalMinutes),28),new LinearLayout.LayoutParams(-1,-2));time.addView(text(updateText("Foco acumulado","Total focus"),12,palette.muted,false));totals.addView(time,new LinearLayout.LayoutParams(0,-2,1.4f));
+        LinearLayout sessions=column();sessions.addView(metricValue(Integer.toString(details.sessions.size()),25),new LinearLayout.LayoutParams(-1,-2));sessions.addView(text(updateText("Sessões","Sessions"),12,palette.muted,false));totals.addView(sessions,new LinearLayout.LayoutParams(0,-2,1));summary.addView(totals);spacer(summary,12);analyticsDivider(summary);
+        summary.addView(ui.detailRow(updateText("Consultar meta por data","Review target by date"),"",0,palette.muted,()->goalPastPicker(details)));
+        analyticsDivider(summary);summary.addView(ui.detailRow(updateText("Revisões de meta","Target revisions"),Integer.toString(details.revisions.size()),0,palette.muted,()->goalRevisionsDialog(details)));addCard(summary);
+        if(details.sessions.isEmpty()){content.addView(text(updateText("Nenhuma sessão registrada.","No sessions recorded."),14,palette.muted,false));return;}
+        section(updateText("Sessões recentes","Recent sessions"));
+        LinearLayout list=card();list.setPadding(dp(12),dp(4),dp(12),dp(4));
+        DateTimeFormatter clock=DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT).withLocale(uiLocale()).withZone(details.zone);
+        int shown=Math.min(goalDetailSessionLimit,details.sessions.size());LocalDate previous=null;
+        for(int i=0;i<shown;i++){
+            MobileData.Entity e=details.sessions.get(i);LocalDate day=MobileHistory.date(e,details.zone);
+            if(!day.equals(previous)){if(previous!=null)spacer(list,8);TextView label=text(goalDate(day),13,palette.muted,true);label.setPadding(0,dp(8),0,dp(4));list.addView(label);previous=day;}else analyticsDivider(list);
+            LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(0,dp(8),0,dp(8));
+            LinearLayout words=column();words.addView(text(e.field("taskName").isEmpty()?updateText("Sessão de foco","Focus session"):e.field("taskName"),15,palette.text,true));words.addView(text(clock.format(Instant.parse(e.field("end"))),12,palette.muted,false));row.addView(words,new LinearLayout.LayoutParams(0,-2,1));
+            TextView length=metricValue(duration(Long.parseLong(e.field("minutes"))),17);length.setGravity(Gravity.END);row.addView(length,new LinearLayout.LayoutParams(0,-2,.55f));list.addView(row);
+        }
+        addCard(list);if(shown<details.sessions.size())content.addView(action(updateText("Mostrar mais sessões","Show more sessions"),false,()->{goalDetailSessionLimit+=20;refreshKeepScroll();}));
+    }
+    private void goalPastPicker(MobileGoalDetails details){
+        LocalDate initial=goalDetailReference==null?details.today:goalDetailReference;
+        android.app.DatePickerDialog picker=new android.app.DatePickerDialog(this,(v,y,m,d)->{
+            goalDetailReference=LocalDate.of(y,m+1,d);LinearLayout form=dialogFields();form.addView(text(goalDate(goalDetailReference),14,palette.muted,false));spacer(form,12);
+            goalProgressBlock(form,details,goalDetailReference,true);analyticsDialog(updateText("Meta consultada","Selected target"),form);
+        },initial.getYear(),initial.getMonthValue()-1,initial.getDayOfMonth());
+        picker.getDatePicker().setMaxDate(details.today.plusDays(1).atStartOfDay(details.zone).toInstant().toEpochMilli()-1);picker.show();
+    }
+    private void goalRevisionsDialog(MobileGoalDetails details){
+        LinearLayout form=dialogFields();
+        for(int i=0;i<details.revisions.size();i++){if(i>0)analyticsDivider(form);MobileGoalDetails.Revision revision=details.revisions.get(i);LinearLayout row=column();row.setPadding(0,dp(10),0,dp(10));row.addView(text(revision.target+" pomodoros · "+tr(MobilePlanning.periodLabel(revision.period)),15,palette.text,true));row.addView(text(updateText("Desde ","Since ")+goalDate(revision.from),12,palette.muted,false));form.addView(row);}
+        analyticsDialog(updateText("Revisões de meta","Target revisions"),form);
+    }
+    private void quickGoal(){
+        MobileGoalDraft draft=new MobileGoalDraft(null);LinearLayout form=dialogFields();
+        EditText name=taskEditorField(form,tr("Nome"),updateText("Ex.: Estudar inglês","E.g. Study English"),"",120,false);
+        EditText target=taskEditorField(form,updateText("Pomodoros por período","Pomodoros per period"),"",draft.amount,3,false);target.setInputType(InputType.TYPE_CLASS_NUMBER);
+        android.widget.Spinner period=dropdown(form,tr("Recorrência"),java.util.Arrays.asList(updateText("Diária","Daily"),updateText("Semanal","Weekly"),updateText("Mensal","Monthly")),1);
+        Runnable capture=()->{draft.name=name.getText().toString();draft.amount=target.getText().toString();draft.period=MobilePlanning.PERIODS[Math.max(0,period.getSelectedItemPosition())];};
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(updateText("Novo objetivo","New goal")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null)
+            .setNeutralButton(updateText("Mais opções","More options"),(d,w)->{capture.run();goalEditor(null,draft);}).setPositiveButton(tr("Salvar"),null).create();
+        dialog.show();styleTaskDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{capture.run();if(!draft.validName()){name.setError(updateText("Informe um nome.","Enter a name."));return;}if(!draft.validTarget()){target.setError(updateText("Escolha de 1 a 200.","Choose from 1 to 200."));return;}
+            try{database.create(MobileData.GOAL,draft.fields(stats.today));}catch(RuntimeException ex){name.setError(updateText("Não foi possível salvar. Tente novamente.","Could not save. Try again."));return;}
+            resetGoalFilters();dialog.dismiss();refreshKeepScroll();kickSync();});
+        name.requestFocus();if(dialog.getWindow()!=null)dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE|android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+    }
+    private void openGoalFocus(String id){
+        if(activeFocus!=null||!storageOk)return;
+        setPreparedLink(id,"");prefs.edit().putBoolean("next_rest",false).apply();go(MobilePage.FOCUS);
+    }
+    private String goalDate(LocalDate date){return date.format(DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM).withLocale(uiLocale()));}
+    private void goalProgressBlock(LinearLayout c,MobileGoalDetails details,LocalDate date,boolean detailed){
+        MobileHistory.GoalProgress p=date.equals(details.today)?details.current:details.progress(date);MobileGoalDetails.Revision revision=details.revisionAt(date);
+        if(p==null||revision==null){c.addView(text(updateText("Sem meta registrada nesta data.","No target recorded on this date."),14,palette.muted,false));return;}
+        LinearLayout r=new LinearLayout(this);r.setGravity(Gravity.CENTER_VERTICAL);
+        TextView value=text(p.count+" / "+p.target+" pomodoros",19,palette.text,true);r.addView(value,new LinearLayout.LayoutParams(0,-2,1));
+        long percent=MobileGoalDetails.percent(p.count,p.target);r.addView(text(percent+"%",19,p.count>=p.target?(light?0xff197047:0xff80dca6):palette.accent,true));c.addView(r);spacer(c,8);
+        progressBar(c,p.count,p.target);spacer(c,6);
+        c.addView(text(p.count>=p.target?updateText("Meta atingida","Target achieved"):updateText("Faltam ","Remaining: ")+(p.target-p.count)+" pomodoros",13,palette.muted,false));
+        if(detailed){
+            spacer(c,8);c.addView(text(tr(MobilePlanning.periodLabel(revision.period))+" · "+goalDate(p.from)+" – "+goalDate(p.until.minusDays(1)),13,palette.muted,false));
+            c.addView(text(updateText("Contabilizado até: ","Counted through: ")+goalDate(date),13,palette.muted,false));
+            if(p.partial)c.addView(text(updateText("Meta vigente desde "+goalDate(revision.from)+".","Target effective since "+goalDate(revision.from)+"."),13,palette.muted,false));
+            else if(date.isBefore(details.today))c.addView(text(updateText("Consulta histórica: apenas sessões até a data escolhida.","Historical view: sessions only through selected date."),12,palette.muted,false));
+        }
+    }
+    private void toggleGoalArchive(MobileData.Entity e,boolean value){if(!MobileData.GOAL.equals(e.type))return;try{Map<String,String> m=new TreeMap<>(e.fields);m.put("archived",Boolean.toString(value));database.write(e.type,e.id,e.version,m);refreshKeepScroll();kickSync();}catch(RuntimeException ex){saveError();}}
     private void deleteRecord(MobileData.Entity e){boolean goal=MobileData.GOAL.equals(e.type);if(goal&&MobilePlanning.linked(records,e.id)){new AlertDialog.Builder(this).setTitle(tr("Objetivo vinculado")).setMessage("Este objetivo possui tarefas vinculadas. Arquive-o ou remova os vínculos antes de excluir.").setPositiveButton("OK",null).show();return;}new AlertDialog.Builder(this).setTitle(goal?"Excluir objetivo?":"Excluir tarefa?").setMessage("Excluir \""+e.field(goal?"name":"title")+"\"? O histórico de eventos será preservado.").setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Excluir"),(d,w)->{try{database.write(e.type,e.id,e.version,null);refreshKeepScroll();kickSync();}catch(RuntimeException ex){saveError();}}).show();}
     private void saveError(){Toast.makeText(this,"Não foi possível salvar. Atualize e tente novamente.",Toast.LENGTH_LONG).show();refreshKeepScroll();}
     private void createDialog(boolean goal){editor(goal,null);}
@@ -345,123 +1326,761 @@ public final class MainActivity extends Activity {
 
     private LinearLayout dialogFields(){LinearLayout form=column();form.setPadding(dp(20),dp(12),dp(20),dp(8));form.setBackgroundColor(palette.panel);return form;}
     private ScrollView dialogScroll(LinearLayout form){ScrollView s=new ScrollView(this);s.setFillViewport(false);s.addView(form);return s;}
-    private void filterDialog(){LinearLayout form=dialogFields();EditText query=field(form,"Buscar título, descrição ou objetivo",taskQuery,160,false);android.widget.Spinner status=dropdown(form,"Situação",java.util.Arrays.asList(MobilePlanning.STATUSES),taskStatus);List<String> cats=new ArrayList<>();cats.add("Todas as categorias");cats.addAll(MobilePlanning.categories(records));android.widget.Spinner category=dropdown(form,"Categoria",cats,taskCategory.isEmpty()?0:cats.indexOf(taskCategory));List<String> priorities=java.util.Arrays.asList("Todas as prioridades","Baixa","Normal","Alta");android.widget.Spinner priority=dropdown(form,"Prioridade",priorities,taskPriority.isEmpty()?0:java.util.Arrays.asList(MobilePlanning.PRIORITIES).indexOf(taskPriority)+1);new AlertDialog.Builder(this).setTitle(tr("Filtrar tarefas")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Aplicar"),(d,w)->{taskQuery=query.getText().toString();taskStatus=status.getSelectedItemPosition();taskCategory=category.getSelectedItemPosition()==0?"":cats.get(category.getSelectedItemPosition());taskPriority=priority.getSelectedItemPosition()==0?"":MobilePlanning.PRIORITIES[priority.getSelectedItemPosition()-1];refreshKeepScroll();}).show();}
     private void editor(boolean goal,MobileData.Entity old){
-        if(!storageOk)return;LinearLayout form=dialogFields();EditText name=field(form,goal?"Nome do objetivo":"Título da tarefa",old==null?"":old.field(goal?"name":"title"),old!=null&&old.field(goal?"name":"title").length()>120?160:120,false);EditText desc=field(form,tr("Descrição (opcional)"),old==null?"":old.field("description"),2000,true);List<String> known=MobilePlanning.categories(records);String currentCategory=old==null?"Sem categoria":old.field("category");if(!known.contains(currentCategory))known.add(currentCategory);android.widget.Spinner cat=dropdown(form,"Categoria",known,known.indexOf(currentCategory));
-        final EditText target;final android.widget.Spinner period,priority,goalChoice;final List<String> goalIds=new ArrayList<>();final LocalDate[] due={old==null?(page==MobilePage.TASKS?selectedDate:null):old.field("due").isEmpty()?null:LocalDate.parse(old.field("due"))};
-        if(goal){target=field(form,"Meta de pomodoros (1 a 200)",old==null?"5":old.field("target"),3,false);target.setInputType(InputType.TYPE_CLASS_NUMBER);period=dropdown(form,"Período",java.util.Arrays.asList("Diária","Semanal","Mensal"),old==null?1:java.util.Arrays.asList(MobilePlanning.PERIODS).indexOf(old.field("period")));priority=null;goalChoice=null;}
-        else{target=null;period=null;List<String> names=new ArrayList<>();names.add("Sem objetivo");goalIds.add("");String current=old==null?"":old.field("goal");for(MobileData.Entity e:records)if(MobileData.GOAL.equals(e.type)&&(!MobilePlanning.archived(e)||e.id.equals(current))){goalIds.add(e.id);names.add(e.field("name")+(MobilePlanning.archived(e)?" (arquivado)":""));}if(!goalIds.contains(current)){goalIds.add(current);names.add("Objetivo indisponível");}goalChoice=dropdown(form,"Objetivo vinculado",names,goalIds.indexOf(current));priority=dropdown(form,"Prioridade",java.util.Arrays.asList("Baixa","Normal","Alta"),old==null?1:java.util.Arrays.asList(MobilePlanning.PRIORITIES).indexOf(old.field("priority")));
-            form.addView(text(tr("Prazo (opcional)"),13,palette.muted,true));TextView date=text(due[0]==null?"Sem prazo":dateLabel(due[0].toString()),15,palette.text,true);form.addView(date);spacer(form,6);LinearLayout dr=new LinearLayout(this);choice(dr,tr("Selecionar data"),false,()->{LocalDate initial=due[0]==null?LocalDate.now():due[0];new android.app.DatePickerDialog(this,(v,y,m,d)->{due[0]=LocalDate.of(y,m+1,d);date.setText(dateLabel(due[0].toString()));},initial.getYear(),initial.getMonthValue()-1,initial.getDayOfMonth()).show();});choice(dr,tr("Sem prazo"),false,()->{due[0]=null;date.setText(tr("Sem prazo"));});form.addView(dr);}
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(old==null?(goal?"Novo objetivo":"Nova tarefa"):(goal?"Editar objetivo":"Editar tarefa")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Salvar"),null).create();
-        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{Map<String,String> m;try{m=goal?MobilePlanning.goal(old,name.getText().toString(),desc.getText().toString(),known.get(cat.getSelectedItemPosition()),Integer.parseInt(target.getText().toString()),MobilePlanning.PERIODS[period.getSelectedItemPosition()],LocalDate.now()):MobilePlanning.task(old,name.getText().toString(),desc.getText().toString(),known.get(cat.getSelectedItemPosition()),goalIds.get(goalChoice.getSelectedItemPosition()),due[0],MobilePlanning.PRIORITIES[priority.getSelectedItemPosition()]);}catch(RuntimeException ex){Toast.makeText(this,"Confira o nome, os campos e a meta (1 a 200).",Toast.LENGTH_LONG).show();return;}try{if(old==null)database.create(goal?MobileData.GOAL:MobileData.TASK,m);else database.write(old.type,old.id,old.version,m);dialog.dismiss();if(old==null&&page==MobilePage.TASKS){if(goal)showArchived=false;else{taskStatus=0;taskQuery="";taskCategory="";taskPriority="";selectedDate=due[0];if(due[0]!=null)calendarMonth=java.time.YearMonth.from(due[0]);}}refreshKeepScroll();kickSync();}catch(RuntimeException ex){dialog.dismiss();saveError();}}));dialog.show();
+        if(!storageOk)return;
+        if(goal)goalEditor(old);else taskEditor(old);
     }
-    private void updateDial(){if(focusDial==null)return;boolean rest=prepareRest();if(activeFocus==null){long ms=duration(rest)*60000L;focusDial.update(ms,ms,rest?"DESCANSO":"PRONTO PARA FOCAR");}else{focusDial.update(activeFocus.remainingAt(MobileTime.now(this)),activeFocus.minutes*60000L,activeFocus.running()?(activeFocus.remainingAt(MobileTime.now(this))==0?"AGUARDANDO SINCRONIZAÇÃO":activeFocus.rest()?"DESCANSO":"EM FOCO"):"PAUSADO");}}
-    private void focus(){
-        heading("Focus","Concentre-se no que importa.");if(!storageOk){storageError();return;}
-        boolean rest=activeFocus==null?prepareRest():activeFocus.rest();LinearLayout c=card();c.setGravity(Gravity.CENTER_HORIZONTAL);
-        LinearLayout modes=new LinearLayout(this);if(activeFocus==null){choice(modes,"Foco",!rest,()->{prefs.edit().putBoolean("next_rest",false).apply();refreshKeepScroll();});choice(modes,"Descanso",rest,()->{prefs.edit().putBoolean("next_rest",true).apply();refreshKeepScroll();});c.addView(modes);}else c.addView(text(rest?"Sessão de descanso":"Sessão de foco",16,palette.accent,true));
-        focusDial=new FocusDial(this,palette);c.addView(focusDial,new LinearLayout.LayoutParams(-1,dp(270)));updateDial();
-        if(activeFocus==null){
-            c.addView(action(rest?"Iniciar descanso":"Iniciar foco",true,()->startFocusDialog(rest)));spacer(c,8);c.addView(action(tr("Ajustar duração"),false,this::durationDialog));
-        }else{
-            MobileFocus f=activeFocus;String task=f.taskName.isEmpty()?"Sem tarefa":f.taskName;String goal=f.goalName.isEmpty()?"Sem objetivo":f.goalName;if(!rest){TextView linked=text(task+" · "+goal,14,palette.muted,false);linked.setGravity(Gravity.CENTER);c.addView(linked);spacer(c,10);}
-            c.addView(action(f.running()?"Pausar":"Continuar",true,()->{try{Instant now=MobileTime.now(this);if(activeFocus.remainingAt(now)==0){if(!database.mayFinishFocus(focusVersion())){Toast.makeText(this,"Aguardando conclusão no dispositivo de origem.",Toast.LENGTH_SHORT).show();return;}database.focusEnd(focusVersion(),true,now);prefs.edit().putBoolean("next_rest",!activeFocus.rest()).apply();}else database.focusChange(focusVersion(),activeFocus.toggle(now),now);refreshKeepScroll();kickSync();}catch(RuntimeException e){saveError();}}));spacer(c,8);
-            c.addView(action(tr("Cancelar sessão"),false,()->new AlertDialog.Builder(this).setTitle(tr("Cancelar sessão?")).setMessage(tr("A sessão incompleta não será contabilizada como pomodoro.")).setNegativeButton(tr("Voltar"),null).setPositiveButton(tr("Cancelar sessão"),(d,w)->{try{if(activeFocus==null||!activeFocus.interval.equals(f.interval))return;Instant now=MobileTime.now(this);boolean finish=activeFocus.running()&&activeFocus.remainingAt(now)==0;if(finish&&!database.mayFinishFocus(focusVersion())){Toast.makeText(this,"Aguardando conclusão no dispositivo de origem.",Toast.LENGTH_SHORT).show();return;}database.focusEnd(focusVersion(),finish,now);if(finish)prefs.edit().putBoolean("next_rest",!activeFocus.rest()).apply();refreshKeepScroll();}catch(RuntimeException e){saveError();}}).show()));
-        }
-        addCard(c);companion();infoCard(tr("Sessão sincronizável"),"Com a rede ativa, início, pausa, retomada e encerramento compatíveis são trocados. Apenas o aparelho que iniciou a sessão registra a conclusão automática. O celular usa o horário estimado do PC quando conectado. Mantenha data e hora automáticas nos dois aparelhos.",resourceId("drawable","ff_sync"),null,null);
-    }
-    private void durationDialog(){if(pairState!=null&&pairState.paired&&prefs.getBoolean("auto_sync",false)){new AlertDialog.Builder(this).setTitle(tr("Duração compartilhada")).setMessage("Com a sincronização ativa, ajuste as durações padrão nas configurações do PC. O celular acompanha esses valores.").setPositiveButton("OK",null).show();return;}LinearLayout form=dialogFields();EditText focus=field(form,"Foco (1–180 min)",Integer.toString(duration(false)),3,false);focus.setInputType(InputType.TYPE_CLASS_NUMBER);EditText rest=field(form,"Descanso (1–60 min)",Integer.toString(duration(true)),2,false);rest.setInputType(InputType.TYPE_CLASS_NUMBER);AlertDialog d=new AlertDialog.Builder(this).setTitle(tr("Durações padrão")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Salvar"),null).create();d.setOnShowListener(w->d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{try{int f=Integer.parseInt(focus.getText().toString()),r=Integer.parseInt(rest.getText().toString());if(f<1||f>180||r<1||r>60)throw new IllegalArgumentException();prefs.edit().putInt("focus_minutes",f).putInt("rest_minutes",r).apply();d.dismiss();refreshKeepScroll();}catch(RuntimeException e){Toast.makeText(this,"Confira as durações.",Toast.LENGTH_SHORT).show();}}));d.show();}
-    private void startFocusDialog(boolean rest){
-        if(rest){startFocus(true,null,null);return;}
-        LinearLayout form=dialogFields();List<MobileData.Entity> source=database.snapshot();
-        List<MobileData.Entity> goals=new ArrayList<>();goals.add(null);goals.addAll(MobilePlanning.focusGoals(source));
-        List<String> goalNames=new ArrayList<>();goalNames.add("Sem objetivo");for(int i=1;i<goals.size();i++)goalNames.add(goals.get(i).field("name"));
-        android.widget.Spinner g=dropdown(form,"Objetivo (opcional)",goalNames,0);
-        List<MobileData.Entity> tasks=new ArrayList<>();tasks.add(null);
-        android.widget.Spinner t=dropdown(form,"Tarefa (opcional)",java.util.Collections.singletonList("Sem tarefa"),0);
-        final String[] shownGoal={null};
-        Runnable filter=()->{int gi=g.getSelectedItemPosition();String goalId=gi>0&&gi<goals.size()?goals.get(gi).id:"";
-            if(goalId.equals(shownGoal[0]))return;
-            int ti=t.getSelectedItemPosition();String oldId=ti>0&&ti<tasks.size()?tasks.get(ti).id:"";
-            tasks.clear();tasks.add(null);tasks.addAll(MobilePlanning.focusTasks(source,goalId));
-            List<String> names=new ArrayList<>();names.add("Sem tarefa");int selected=0;
-            for(int i=1;i<tasks.size();i++){names.add(tasks.get(i).field("title"));if(tasks.get(i).id.equals(oldId))selected=i;}
-            t.setAdapter(spinnerAdapter(names));t.setSelection(selected);shownGoal[0]=goalId;
-        };
-        g.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
-            public void onItemSelected(android.widget.AdapterView<?> parent,View v,int position,long id){filter.run();}
-            public void onNothingSelected(android.widget.AdapterView<?> parent){filter.run();}
-        });filter.run();
-        new AlertDialog.Builder(this).setTitle("Iniciar foco · "+duration(false)+" min").setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Iniciar"),(d,w)->{
-            filter.run();int gi=g.getSelectedItemPosition(),ti=t.getSelectedItemPosition();
-            startFocus(false,ti>0&&ti<tasks.size()?tasks.get(ti):null,gi>0&&gi<goals.size()?goals.get(gi):null);
-        }).show();
-    }
-    private void startFocus(boolean rest,MobileData.Entity task,MobileData.Entity goal){try{
-        if(!rest){List<MobileData.Entity> current=database.snapshot();String goalId=goal==null?"":goal.id;String taskId=task==null?"":task.id;
-            goal=MobilePlanning.focusSelection(MobilePlanning.focusGoals(current),goalId);
-            task=MobilePlanning.focusSelection(MobilePlanning.focusTasks(current,goalId),taskId);
-        }
-        Instant now=MobileTime.now(this);MobileFocus f=MobileFocus.start(rest,duration(rest),now,goal==null?"":goal.id,task==null?"":task.id,goal==null?"":goal.field("name"),task==null?"":task.field("title"));database.focusChange(focusVersion(),f,now);refreshKeepScroll();kickSync();
-    }catch(RuntimeException e){new AlertDialog.Builder(this).setTitle(tr("Não foi possível iniciar")).setMessage("Os dados podem ter mudado. Confira a seleção e tente novamente.").setPositiveButton("OK",null).show();refreshKeepScroll();}}
+    /** Native, themed editor with scrolling form and a fixed footer. */
+    private void goalEditor(MobileData.Entity old){goalEditor(old,new MobileGoalDraft(old));}
+    private void goalEditor(MobileData.Entity old,MobileGoalDraft draft){
+        LinearLayout form=column();form.setPadding(dp(16),dp(8),dp(16),dp(12));form.setBackgroundColor(palette.bg);form.setFocusableInTouchMode(true);
+        LinearLayout info=taskEditorSection(form,updateText("Informações","Information"));
+        EditText name=taskEditorField(info,tr("Nome"),updateText("Ex.: Estudar inglês","E.g. Study English"),draft.name,Math.max(120,draft.name.length()),false);
+        EditText desc=taskEditorField(info,tr("Descrição (opcional)"),updateText("Descreva seu objetivo","Describe your goal"),draft.description,Math.max(2000,draft.description.length()),true);
+        LinearLayout organization=taskEditorSection(form,updateText("Organização","Organization"));
+        List<String> known=categoryIds();if(!known.contains(draft.category))known.add(draft.category);
+        android.widget.Spinner cat=categoryDropdown(organization,"Categoria",known,known.indexOf(draft.category));cat.setBackgroundTintList(ColorStateList.valueOf(palette.muted));
+        organization.addView(text(tr("Recorrência"),13,palette.muted,true));spacer(organization,6);
+        TextView[] periods=new TextView[3];
+        String[] periodNames={updateText("Diária","Daily"),updateText("Semanal","Weekly"),updateText("Mensal","Monthly")};
+        Runnable refreshPeriod=()->{for(int i=0;i<3;i++){boolean selected=MobilePlanning.PERIODS[i].equals(draft.period);periods[i].setText(periodNames[i]);editorMode(periods[i],selected);}};
+        LinearLayout periodRow=new LinearLayout(this);
+        for(int i=0;i<3;i++){final int index=i;TextView v=action(periodNames[i],false,()->{draft.period=MobilePlanning.PERIODS[index];refreshPeriod.run();});v.setTextSize(13);v.setPadding(dp(3),dp(8),dp(3),dp(8));periods[i]=v;LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);if(i>0)lp.setMarginStart(dp(6));periodRow.addView(v,lp);}
+        organization.addView(periodRow);refreshPeriod.run();
 
-    private String shortDate(LocalDate d){return d.format(DateTimeFormatter.ofPattern("dd/MM",PT));}
-    private String fullDate(LocalDate d){return d.format(DateTimeFormatter.ofPattern("dd/MM/yyyy",PT));}
+        LinearLayout focus=taskEditorSection(form,updateText("Meta de dedicação","Focus target"));
+        focus.addView(text(updateText("Pomodoros por período (1 a 200)","Pomodoros per period (1–200)"),13,palette.muted,true));spacer(focus,8);
+        LinearLayout stepper=new LinearLayout(this);stepper.setGravity(Gravity.CENTER_VERTICAL);
+        EditText amount=new EditText(this);amount.setSingleLine(true);amount.setInputType(InputType.TYPE_CLASS_NUMBER);amount.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});
+        amount.setText(draft.amount);amount.setTextSize(20);amount.setTextColor(palette.text);amount.setGravity(Gravity.CENTER);amount.setBackground(shape(palette.bg,12,palette.border));amount.setMinimumHeight(dp(48));amount.setContentDescription(updateText("Pomodoros por período","Pomodoros per period"));
+        TextView minus=action("−",false,()->{}),plus=action("+",false,()->{});minus.setTextSize(20);plus.setTextSize(20);
+        minus.setContentDescription(updateText("Diminuir pomodoros","Decrease pomodoros"));plus.setContentDescription(updateText("Aumentar pomodoros","Increase pomodoros"));
+        minus.setOnClickListener(v->{draft.amount=amount.getText().toString();amount.setText(Integer.toString(draft.step(-1)));});plus.setOnClickListener(v->{draft.amount=amount.getText().toString();amount.setText(Integer.toString(draft.step(1)));});
+        stepper.addView(minus,new LinearLayout.LayoutParams(dp(48),dp(48)));LinearLayout.LayoutParams ap=new LinearLayout.LayoutParams(0,dp(48),1);ap.setMargins(dp(8),0,dp(8),0);stepper.addView(amount,ap);stepper.addView(plus,new LinearLayout.LayoutParams(dp(48),dp(48)));focus.addView(stepper);spacer(focus,10);
+        TextView estimateText=text("",16,palette.accent,true);focus.addView(estimateText);
+        int sessionMinutes=duration(false);
+        Runnable estimate=()->{draft.amount=amount.getText().toString();if(!draft.validTarget()){estimateText.setText(updateText("Informe uma meta válida","Enter a valid target"));return;}long mins=(long)draft.target()*sessionMinutes;estimateText.setText(updateText("Tempo estimado: ","Estimated time: ")+(mins/60)+"h "+(mins%60)+"min · "+sessionMinutes+updateText(" min por sessão"," min per session"));};
+        amount.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence t,int start,int count,int after){}public void onTextChanged(CharSequence t,int start,int before,int count){estimate.run();}public void afterTextChanged(android.text.Editable t){}});
+        estimate.run();
+        if(old!=null){spacer(focus,8);focus.addView(text(updateText("Alterações na meta ou recorrência valem a partir de hoje. O histórico anterior é preservado.","Target or recurrence changes take effect today. Previous history is preserved."),13,palette.muted,false));}
+        TextView saveModel=action(updateText("Salvar como modelo pessoal","Save as personal template"),false,()->{});form.addView(saveModel,new LinearLayout.LayoutParams(-1,-2));
+
+        LinearLayout layout=column();layout.setBackgroundColor(palette.bg);
+        LinearLayout headerBox=new LinearLayout(this);headerBox.setGravity(Gravity.CENTER_VERTICAL);headerBox.setPadding(dp(16),dp(10),dp(12),dp(10));headerBox.setBackgroundColor(palette.panel);
+        headerBox.addView(icon(resourceId("drawable","ff_goal"),24,palette.accent));
+        TextView headerTitle=text(old==null?updateText("Novo objetivo","New goal"):updateText("Editar objetivo","Edit goal"),22,palette.text,true);headerTitle.setPadding(dp(10),0,dp(8),0);
+        headerBox.addView(headerTitle,new LinearLayout.LayoutParams(0,-2,1));
+        TextView close=action("×",false,()->{});close.setTextSize(22);close.setContentDescription(tr("Fechar"));headerBox.addView(close,new LinearLayout.LayoutParams(dp(48),-2));layout.addView(headerBox);
+        LinearLayout modeRow=new LinearLayout(this);modeRow.setPadding(dp(16),dp(8),dp(16),dp(8));
+        TextView formMode=action(updateText("Formulário","Form"),false,()->{});
+        TextView modelMode=action(updateText("Usar modelo","Use template"),false,()->{});
+        modeRow.addView(formMode,new LinearLayout.LayoutParams(0,-2,1));LinearLayout.LayoutParams modelLp=new LinearLayout.LayoutParams(0,-2,1);modelLp.setMarginStart(dp(8));modeRow.addView(modelMode,modelLp);layout.addView(modeRow);
+        ScrollView body=dialogScroll(form);body.setFillViewport(true);layout.addView(body,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout modelHost=column();modelHost.setVisibility(View.GONE);layout.addView(modelHost,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout footer=column();footer.setPadding(dp(16),dp(10),dp(16),dp(12));footer.setBackgroundColor(palette.panel);
+        TextView error=text("",13,light?0xffad2828:0xffff8585,true);error.setVisibility(View.GONE);footer.addView(error);
+        LinearLayout buttons=new LinearLayout(this);TextView cancel=action(tr("Cancelar"),false,()->{});
+        TextView save=action(updateText("Salvar objetivo","Save goal"),true,()->{});
+        buttons.addView(cancel,new LinearLayout.LayoutParams(0,-2,1));LinearLayout.LayoutParams saveLp=new LinearLayout.LayoutParams(0,-2,2);saveLp.setMarginStart(dp(8));buttons.addView(save,saveLp);footer.addView(buttons);layout.addView(footer);
+        Runnable capture=()->{
+            draft.name=name.getText().toString();draft.description=desc.getText().toString();draft.amount=amount.getText().toString();
+            int categoryIndex=cat.getSelectedItemPosition();if(categoryIndex>=0&&categoryIndex<known.size())draft.category=known.get(categoryIndex);
+        };
+        boolean[] browsing={false};
+        Runnable showForm=()->{
+            android.view.inputmethod.InputMethodManager keyboard=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(keyboard!=null&&modelHost.getWindowToken()!=null)keyboard.hideSoftInputFromWindow(modelHost.getWindowToken(),0);
+            browsing[0]=false;modelHost.setVisibility(View.GONE);modelHost.removeAllViews();body.setVisibility(View.VISIBLE);footer.setVisibility(View.VISIBLE);
+            editorMode(formMode,true);editorMode(modelMode,false);
+        };
+        java.util.function.Consumer<MobileTemplates.Template> useModel=t->{
+            capture.run();
+            Runnable apply=()->{
+                draft.applyTemplate(t,isEnglishUi(),categoryCatalog()::resolve);
+                if(!known.contains(draft.category)){known.add(draft.category);((android.widget.ArrayAdapter<?>)cat.getAdapter()).notifyDataSetChanged();}
+                cat.setSelection(known.indexOf(draft.category));name.setText(draft.name);desc.setText(draft.description);amount.setText(draft.amount);refreshPeriod.run();estimate.run();
+                name.setError(null);desc.setError(null);amount.setError(null);error.setVisibility(View.GONE);
+                showForm.run();form.requestFocus();body.post(()->body.smoothScrollTo(0,0));
+            };
+            if(!draft.name.trim().isEmpty()||!draft.description.trim().isEmpty())
+                new AlertDialog.Builder(this).setTitle(updateText("Aplicar modelo?","Apply template?")).setMessage(updateText("O nome, a descrição, a categoria, a recorrência e a meta serão substituídos.","Name, description, category, recurrence and target will be replaced."))
+                    .setNegativeButton(tr("Cancelar"),null).setPositiveButton(updateText("Aplicar","Apply"),(d,w)->apply.run()).show();
+            else apply.run();
+        };
+        formMode.setOnClickListener(v->showForm.run());
+        modelMode.setOnClickListener(v->{
+            if(browsing[0])return;
+            capture.run();
+            android.view.inputmethod.InputMethodManager keyboard=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(keyboard!=null&&name.getWindowToken()!=null)keyboard.hideSoftInputFromWindow(name.getWindowToken(),0);
+            browsing[0]=true;body.setVisibility(View.GONE);footer.setVisibility(View.GONE);modelHost.setVisibility(View.VISIBLE);
+            editorMode(formMode,false);editorMode(modelMode,true);
+            modelHost.removeAllViews();modelHost.addView(templateBrowser(true,useModel),new LinearLayout.LayoutParams(-1,-1));
+        });
+        saveModel.setOnClickListener(v->{
+            capture.run();
+            try{
+                boolean added=templates(true).addGoal(draft.name,categoryCatalog().resolve(draft.category),draft.description,draft.target(),draft.period);
+                Toast.makeText(this,added?updateText("Modelo pessoal salvo. Nenhum objetivo foi criado.","Personal template saved. No goal was created."):updateText("Esse modelo já existe.","This template already exists."),Toast.LENGTH_LONG).show();
+            }catch(IllegalArgumentException ex){
+                Toast.makeText(this,updateText("Confira o nome, a descrição e a meta de 1 a 200.","Check the name, description and target (1–200)."),Toast.LENGTH_LONG).show();
+            }catch(java.io.IOException ex){
+                Toast.makeText(this,updateText("Não foi possível salvar o modelo. Os modelos existentes foram preservados.","Could not save the template. Existing templates were preserved."),Toast.LENGTH_LONG).show();
+            }
+        });
+        editorMode(formMode,true);editorMode(modelMode,false);
+        final Runnable[] quit={null};
+        android.app.Dialog dialog=new android.app.Dialog(this,light?android.R.style.Theme_Material_Light_NoActionBar:android.R.style.Theme_Material_NoActionBar){
+            @Override public void onBackPressed(){if(quit[0]!=null)quit[0].run();else super.onBackPressed();}
+        };
+        quit[0]=()->{
+            if(browsing[0]){showForm.run();return;}
+            capture.run();
+            if(!draft.changed()){dialog.dismiss();return;}
+            new AlertDialog.Builder(dialog.getContext()).setTitle(updateText("Descartar alterações?","Discard changes?"))
+                .setMessage(updateText("As alterações que ainda não foram salvas serão perdidas.","Unsaved changes will be lost."))
+                .setNegativeButton(updateText("Continuar editando","Keep editing"),null)
+                .setPositiveButton(updateText("Descartar","Discard"),(d,w)->dialog.dismiss()).show();
+        };
+        close.setOnClickListener(v->quit[0].run());cancel.setOnClickListener(v->quit[0].run());
+        save.setOnClickListener(v->{
+            capture.run();error.setVisibility(View.GONE);name.setError(null);desc.setError(null);amount.setError(null);
+            if(!draft.validName()){name.setError(updateText("Informe um nome de até 120 caracteres.","Enter a name of up to 120 characters."));name.requestFocus();body.post(()->body.smoothScrollTo(0,0));return;}
+            if(!draft.validDescription()){desc.setError(updateText("A descrição pode ter até 2000 caracteres.","Description can contain up to 2000 characters."));desc.requestFocus();return;}
+            if(!draft.validTarget()){amount.setError(updateText("Informe uma meta de 1 a 200.","Enter a target from 1 to 200."));amount.requestFocus();return;}
+            Map<String,String> fields;
+            try{fields=draft.fields(LocalDate.now());}catch(RuntimeException ex){error.setText(updateText("Confira os campos do objetivo.","Check the goal fields."));error.setVisibility(View.VISIBLE);return;}
+            save.setEnabled(false);
+            try{
+                if(old==null)database.create(MobileData.GOAL,fields);else database.write(old.type,old.id,old.version,fields);
+            }catch(RuntimeException ex){
+                error.setText(updateText("Não foi possível salvar. Se o objetivo mudou no PC, copie o texto e reabra o editor.","Could not save. If the goal changed on the PC, copy your text and reopen the editor."));
+                error.setVisibility(View.VISIBLE);save.setEnabled(true);return;
+            }
+            android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(ime!=null)ime.hideSoftInputFromWindow(name.getWindowToken(),0);
+            dialog.dismiss();
+            if(old==null&&page==MobilePage.TASKS){showGoals=true;resetGoalFilters();}
+            refreshKeepScroll();kickSync();
+        });
+        dialog.setContentView(layout);dialog.setCanceledOnTouchOutside(false);dialog.show();
+        android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setLayout(-1,-1);window.setStatusBarColor(palette.panel);window.setNavigationBarColor(palette.panel);
+            window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            if(Build.VERSION.SDK_INT>=30){
+                window.setDecorFitsSystemWindows(false);window.setStatusBarColor(Color.TRANSPARENT);window.setNavigationBarColor(Color.TRANSPARENT);
+                layout.setOnApplyWindowInsetsListener((view,insets)->{
+                    android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+                    android.graphics.Insets keyboard=insets.getInsets(WindowInsets.Type.ime());
+                    view.setPadding(bars.left,bars.top,bars.right,Math.max(bars.bottom,keyboard.bottom));return insets;
+                });
+                layout.requestApplyInsets();
+                if(window.getInsetsController()!=null){
+                    int mask=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    window.getInsetsController().setSystemBarsAppearance(light?mask:0,mask);
+                }
+            }
+            if(Build.VERSION.SDK_INT>=33)window.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,()->quit[0].run());
+        }
+        form.requestFocus();
+    }
+    private void taskEditor(MobileData.Entity old){taskEditor(old,new MobileTaskDraft(old,page==MobilePage.TASKS?selectedDate:null));}
+    private void taskEditor(MobileData.Entity old,MobileTaskDraft draft){
+        LinearLayout form=column();form.setPadding(dp(16),dp(8),dp(16),dp(12));form.setBackgroundColor(palette.bg);
+        form.setFocusableInTouchMode(true);
+        LinearLayout info=taskEditorSection(form,updateText("Informações","Information"));
+        EditText name=taskEditorField(info,tr("Título"),updateText("Ex.: Revisar vocabulário","E.g. Review vocabulary"),draft.title,Math.max(120,draft.title.length()),false);
+        EditText desc=taskEditorField(info,tr("Descrição (opcional)"),updateText("Adicione detalhes se precisar","Add details if needed"),draft.description,Math.max(2000,draft.description.length()),true);
+
+        LinearLayout organization=taskEditorSection(form,updateText("Organização","Organization"));
+        List<String> known=categoryIds();
+        if(!known.contains(draft.category))known.add(draft.category);
+        android.widget.Spinner cat=categoryDropdown(organization,"Categoria",known,known.indexOf(draft.category));
+        cat.setBackgroundTintList(ColorStateList.valueOf(palette.muted));
+        List<String> goalIds=new ArrayList<>(),goalNames=new ArrayList<>();
+        goalIds.add("");goalNames.add(updateText("Sem objetivo","No goal"));
+        for(MobileData.Entity e:MobileTaskDraft.goalOptions(records,draft.goal)){
+            goalIds.add(e.id);goalNames.add(e.field("name")+(MobilePlanning.archived(e)?updateText(" (arquivado)"," (archived)"):""));
+        }
+        if(!goalIds.contains(draft.goal)){goalIds.add(draft.goal);goalNames.add(updateText("Objetivo indisponível","Goal unavailable"));}
+        android.widget.Spinner goalChoice=dropdown(organization,tr("Objetivo (opcional)"),goalNames,goalIds.indexOf(draft.goal));
+        goalChoice.setBackgroundTintList(ColorStateList.valueOf(palette.muted));
+
+        LinearLayout planning=taskEditorSection(form,tr("Planejamento"));
+        planning.addView(text(tr("Prazo (opcional)"),13,palette.muted,true));spacer(planning,6);
+        TextView date=action("",false,()->{});date.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);date.setPadding(dp(12),dp(8),dp(12),dp(8));
+        LinearLayout dateRow=new LinearLayout(this);dateRow.addView(date,new LinearLayout.LayoutParams(0,-2,1));
+        TextView clear=action("×",false,()->{});clear.setTextSize(22);clear.setContentDescription(updateText("Remover prazo","Clear due date"));
+        LinearLayout.LayoutParams clearParams=new LinearLayout.LayoutParams(dp(48),-2);clearParams.setMarginStart(dp(8));dateRow.addView(clear,clearParams);planning.addView(dateRow);
+        Runnable refreshDate=()->{
+            date.setText(draft.due==null?tr("Selecionar data"):draft.due.format(DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM).withLocale(uiLocale())));
+            date.setContentDescription(tr("Prazo (opcional)")+", "+(draft.due==null?tr("Sem prazo"):date.getText()));
+            clear.setEnabled(draft.due!=null);clear.setAlpha(draft.due==null?.5f:1f);
+        };
+        date.setOnClickListener(v->{
+            LocalDate initial=draft.due==null?LocalDate.now():draft.due;
+            new android.app.DatePickerDialog(this,(picker,y,m,d)->{draft.due=LocalDate.of(y,m+1,d);refreshDate.run();},initial.getYear(),initial.getMonthValue()-1,initial.getDayOfMonth()).show();
+        });
+        clear.setOnClickListener(v->{draft.due=null;refreshDate.run();});refreshDate.run();spacer(planning,8);
+        LinearLayout quickDates=new LinearLayout(this);
+        choice(quickDates,tr("Hoje"),false,()->{draft.due=LocalDate.now();refreshDate.run();});
+        choice(quickDates,updateText("Amanhã","Tomorrow"),false,()->{draft.due=LocalDate.now().plusDays(1);refreshDate.run();});
+        planning.addView(quickDates);spacer(planning,14);
+
+        planning.addView(text(tr("Prioridade"),13,palette.muted,true));spacer(planning,6);
+        String[] priorityLabels={updateText("Baixa","Low"),updateText("Normal","Normal"),updateText("Alta","High")};
+        int[] priorityColors={light?0xff197047:0xff80dca6,light?0xff8b5b00:0xffffce77,light?0xffad2828:0xffff8585};
+        TextView[] choices=new TextView[3];
+        Runnable refreshPriority=()->{
+            for(int i=0;i<choices.length;i++){
+                boolean selected=MobilePlanning.PRIORITIES[i].equals(draft.priority);
+                TextView v=choices[i];v.setSelected(selected);v.setText((selected?"✓ ":"")+priorityLabels[i]);v.setTextColor(priorityColors[i]);
+                v.setBackground(ripple(selected?palette.selected:palette.bg,12,selected?priorityColors[i]:palette.border));
+                v.setContentDescription(tr("Prioridade")+", "+priorityLabels[i]+(selected?updateText(", selecionada",", selected"):""));
+            }
+        };
+        LinearLayout priorities=new LinearLayout(this);
+        for(int i=0;i<choices.length;i++){
+            final int index=i;TextView option=action(priorityLabels[i],false,()->{draft.priority=MobilePlanning.PRIORITIES[index];refreshPriority.run();});
+            option.setPadding(dp(3),dp(8),dp(3),dp(8));option.setTextSize(13);choices[i]=option;
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);if(i>0)lp.setMarginStart(dp(6));priorities.addView(option,lp);
+        }
+        planning.addView(priorities);refreshPriority.run();
+        TextView saveModel=action(updateText("Salvar como modelo pessoal","Save as personal template"),false,()->{});
+        form.addView(saveModel,new LinearLayout.LayoutParams(-1,-2));
+
+        LinearLayout layout=column();layout.setBackgroundColor(palette.bg);
+        LinearLayout headerBox=new LinearLayout(this);headerBox.setGravity(Gravity.CENTER_VERTICAL);headerBox.setPadding(dp(16),dp(10),dp(12),dp(10));headerBox.setBackgroundColor(palette.panel);
+        headerBox.addView(icon(resourceId("drawable","ff_tasks"),24,palette.accent));
+        TextView headerTitle=text(old==null?updateText("Nova tarefa","New task"):updateText("Editar tarefa","Edit task"),22,palette.text,true);headerTitle.setPadding(dp(10),0,dp(8),0);
+        headerBox.addView(headerTitle,new LinearLayout.LayoutParams(0,-2,1));
+        TextView close=action("×",false,()->{});close.setTextSize(22);close.setContentDescription(tr("Fechar"));headerBox.addView(close,new LinearLayout.LayoutParams(dp(48),-2));layout.addView(headerBox);
+        LinearLayout modeRow=new LinearLayout(this);modeRow.setPadding(dp(16),dp(8),dp(16),dp(8));
+        TextView formMode=action(updateText("Formulário","Form"),false,()->{});
+        TextView modelMode=action(updateText("Usar modelo","Use template"),false,()->{});
+        modeRow.addView(formMode,new LinearLayout.LayoutParams(0,-2,1));LinearLayout.LayoutParams modelLp=new LinearLayout.LayoutParams(0,-2,1);modelLp.setMarginStart(dp(8));modeRow.addView(modelMode,modelLp);layout.addView(modeRow);
+        ScrollView body=dialogScroll(form);body.setFillViewport(true);layout.addView(body,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout modelHost=column();modelHost.setVisibility(View.GONE);layout.addView(modelHost,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout footer=column();footer.setPadding(dp(16),dp(10),dp(16),dp(12));footer.setBackgroundColor(palette.panel);
+        TextView error=text("",13,light?0xffad2828:0xffff8585,true);error.setVisibility(View.GONE);footer.addView(error);
+        LinearLayout buttons=new LinearLayout(this);TextView cancel=action(tr("Cancelar"),false,()->{});
+        TextView save=action(updateText("Salvar tarefa","Save task"),true,()->{});
+        buttons.addView(cancel,new LinearLayout.LayoutParams(0,-2,1));LinearLayout.LayoutParams saveLp=new LinearLayout.LayoutParams(0,-2,2);saveLp.setMarginStart(dp(8));buttons.addView(save,saveLp);footer.addView(buttons);layout.addView(footer);
+        Runnable capture=()->{
+            draft.title=name.getText().toString();draft.description=desc.getText().toString();
+            int categoryIndex=cat.getSelectedItemPosition(),goalIndex=goalChoice.getSelectedItemPosition();
+            if(categoryIndex>=0&&categoryIndex<known.size())draft.category=known.get(categoryIndex);
+            if(goalIndex>=0&&goalIndex<goalIds.size())draft.goal=goalIds.get(goalIndex);
+        };
+        boolean[] browsing={false};
+        Runnable showForm=()->{
+            android.view.inputmethod.InputMethodManager keyboard=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(keyboard!=null&&modelHost.getWindowToken()!=null)keyboard.hideSoftInputFromWindow(modelHost.getWindowToken(),0);
+            browsing[0]=false;modelHost.setVisibility(View.GONE);modelHost.removeAllViews();body.setVisibility(View.VISIBLE);footer.setVisibility(View.VISIBLE);
+            editorMode(formMode,true);editorMode(modelMode,false);
+        };
+        java.util.function.Consumer<MobileTemplates.Template> useModel=t->{
+            capture.run();
+            Runnable apply=()->{
+                draft.applyTemplate(t,isEnglishUi(),categoryCatalog()::resolve);
+                if(!known.contains(draft.category)){known.add(draft.category);((android.widget.ArrayAdapter<?>)cat.getAdapter()).notifyDataSetChanged();}
+                cat.setSelection(known.indexOf(draft.category));name.setText(draft.title);desc.setText(draft.description);refreshPriority.run();
+                name.setError(null);desc.setError(null);error.setVisibility(View.GONE);
+                showForm.run();form.requestFocus();body.post(()->body.smoothScrollTo(0,0));
+            };
+            if(!draft.title.trim().isEmpty()||!draft.description.trim().isEmpty())
+                new AlertDialog.Builder(this).setTitle(updateText("Aplicar modelo?","Apply template?")).setMessage(updateText("O título, a descrição, a categoria e a prioridade serão substituídos. O prazo e o objetivo serão mantidos.","Title, description, category and priority will be replaced. Due date and goal will be kept."))
+                    .setNegativeButton(tr("Cancelar"),null).setPositiveButton(updateText("Aplicar","Apply"),(d,w)->apply.run()).show();
+            else apply.run();
+        };
+        formMode.setOnClickListener(v->showForm.run());
+        modelMode.setOnClickListener(v->{
+            if(browsing[0])return;
+            capture.run();
+            android.view.inputmethod.InputMethodManager keyboard=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(keyboard!=null&&name.getWindowToken()!=null)keyboard.hideSoftInputFromWindow(name.getWindowToken(),0);
+            browsing[0]=true;body.setVisibility(View.GONE);footer.setVisibility(View.GONE);modelHost.setVisibility(View.VISIBLE);
+            editorMode(formMode,false);editorMode(modelMode,true);
+            modelHost.removeAllViews();modelHost.addView(templateBrowser(false,useModel),new LinearLayout.LayoutParams(-1,-1));
+        });
+        saveModel.setOnClickListener(v->{
+            capture.run();
+            try{
+                boolean added=taskTemplates().add(draft.title,categoryCatalog().resolve(draft.category),draft.description,draft.priority);
+                Toast.makeText(this,added?updateText("Modelo pessoal salvo. Nenhuma tarefa foi criada.","Personal template saved. No task was created."):updateText("Esse modelo já existe.","This template already exists."),Toast.LENGTH_LONG).show();
+            }catch(IllegalArgumentException ex){
+                Toast.makeText(this,updateText("Informe um título de até 120 caracteres e uma descrição de até 2000.","Enter a title of up to 120 characters and a description of up to 2000."),Toast.LENGTH_LONG).show();
+            }catch(java.io.IOException ex){
+                Toast.makeText(this,updateText("Não foi possível salvar o modelo. Os modelos existentes foram preservados.","Could not save the template. Existing templates were preserved."),Toast.LENGTH_LONG).show();
+            }
+        });
+        editorMode(formMode,true);editorMode(modelMode,false);
+        final Runnable[] quit={null};
+        android.app.Dialog dialog=new android.app.Dialog(this,light?android.R.style.Theme_Material_Light_NoActionBar:android.R.style.Theme_Material_NoActionBar){
+            @Override public void onBackPressed(){if(quit[0]!=null)quit[0].run();else super.onBackPressed();}
+        };
+        quit[0]=()->{
+            if(browsing[0]){showForm.run();return;}
+            capture.run();
+            if(!draft.changed()){dialog.dismiss();return;}
+            new AlertDialog.Builder(dialog.getContext()).setTitle(updateText("Descartar alterações?","Discard changes?"))
+                .setMessage(updateText("As alterações que ainda não foram salvas serão perdidas.","Unsaved changes will be lost."))
+                .setNegativeButton(updateText("Continuar editando","Keep editing"),null)
+                .setPositiveButton(updateText("Descartar","Discard"),(d,w)->dialog.dismiss()).show();
+        };
+        close.setOnClickListener(v->quit[0].run());cancel.setOnClickListener(v->quit[0].run());
+        save.setOnClickListener(v->{
+            capture.run();error.setVisibility(View.GONE);name.setError(null);desc.setError(null);
+            if(!draft.validTitle()){name.setError(updateText("Informe um título de até 120 caracteres.","Enter a title of up to 120 characters."));name.requestFocus();body.post(()->body.smoothScrollTo(0,0));return;}
+            if(!draft.validDescription()){desc.setError(updateText("A descrição pode ter até 2000 caracteres.","Description can contain up to 2000 characters."));desc.requestFocus();return;}
+            Map<String,String> fields;
+            try{fields=draft.fields();}catch(RuntimeException ex){error.setText(updateText("Confira os campos da tarefa.","Check the task fields."));error.setVisibility(View.VISIBLE);return;}
+            save.setEnabled(false);
+            try{
+                if(old==null)database.create(MobileData.TASK,fields);else database.write(old.type,old.id,old.version,fields);
+            }catch(RuntimeException ex){
+                error.setText(updateText("Não foi possível salvar. Se a tarefa mudou no PC, copie o texto e reabra o editor.","Could not save. If the task changed on the PC, copy your text and reopen the editor."));
+                error.setVisibility(View.VISIBLE);save.setEnabled(true);return;
+            }
+            android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(ime!=null)ime.hideSoftInputFromWindow(name.getWindowToken(),0);
+            dialog.dismiss();
+            if(old==null&&page==MobilePage.TASKS&&goalDetailId==null){showGoals=false;taskStatus=1;taskQuery="";taskCategory="";taskPriority="";taskListLimit=60;selectedDate=selectedDate==null?null:draft.due;if(draft.due!=null)calendarMonth=java.time.YearMonth.from(draft.due);}
+            refreshKeepScroll();kickSync();
+        });
+        dialog.setContentView(layout);dialog.setCanceledOnTouchOutside(false);dialog.show();
+        android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setLayout(-1,-1);window.setStatusBarColor(palette.panel);window.setNavigationBarColor(palette.panel);
+            window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            if(Build.VERSION.SDK_INT>=30){
+                window.setDecorFitsSystemWindows(false);window.setStatusBarColor(Color.TRANSPARENT);window.setNavigationBarColor(Color.TRANSPARENT);
+                layout.setOnApplyWindowInsetsListener((view,insets)->{
+                    android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+                    android.graphics.Insets keyboard=insets.getInsets(WindowInsets.Type.ime());
+                    view.setPadding(bars.left,bars.top,bars.right,Math.max(bars.bottom,keyboard.bottom));return insets;
+                });
+                layout.requestApplyInsets();
+                if(window.getInsetsController()!=null){
+                    int mask=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    window.getInsetsController().setSystemBarsAppearance(light?mask:0,mask);
+                }
+            }
+            if(Build.VERSION.SDK_INT>=33)window.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,()->quit[0].run());
+        }
+        form.requestFocus();
+    }
+    private MobileTemplates taskTemplates(){
+        return templates(false);
+    }
+    private MobileTemplates templates(boolean goals){
+        return new MobileTemplates(new java.io.File(getFilesDir(),goals?"goal-models.properties":"task-models.properties").toPath(),goals);
+    }
+    private void editorMode(TextView button,boolean selected){
+        button.setSelected(selected);button.setTextColor(selected?palette.accent:palette.text);
+        button.setBackground(ripple(selected?palette.selected:palette.bg,12,selected?palette.accent:palette.border));
+    }
+    private LinearLayout templateBrowser(boolean goals,java.util.function.Consumer<MobileTemplates.Template> useModel){
+        LinearLayout panel=column();panel.setPadding(dp(16),0,dp(16),dp(10));panel.setFocusableInTouchMode(true);
+        List<MobileTemplates.Template> personal=new ArrayList<>();
+        TextView warning=text("",13,light?0xffad2828:0xffff8585,true);warning.setVisibility(View.GONE);
+        try{personal.addAll(templates(goals).load());}catch(java.io.IOException ex){warning.setText(updateText("Não foi possível ler os modelos pessoais; os modelos prontos continuam disponíveis.","Personal templates could not be read; built-in templates are still available."));warning.setVisibility(View.VISIBLE);}
+        panel.addView(warning);
+        EditText search=new EditText(this);search.setSingleLine(true);search.setTextSize(15);search.setTextColor(palette.text);search.setHintTextColor(palette.muted);
+        search.setHint(updateText("Buscar modelos...","Search templates..."));search.setContentDescription(updateText("Buscar modelos","Search templates"));
+        search.setBackground(shape(palette.panel,12,palette.border));search.setPadding(dp(12),dp(10),dp(12),dp(10));search.setMinimumHeight(dp(48));search.setFilters(new InputFilter[]{new InputFilter.LengthFilter(160)});
+        panel.addView(search,new LinearLayout.LayoutParams(-1,-2));spacer(panel,8);
+        boolean[] onlyPersonal={false};int[] limit={20};
+        LinearLayout sourceRow=new LinearLayout(this);
+        TextView all=action(updateText("Todos os modelos","All templates"),false,()->{}),mine=action(updateText("Meus modelos","My templates"),false,()->{});
+        sourceRow.addView(all,new LinearLayout.LayoutParams(0,-2,1));LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(0,-2,1);mp.setMarginStart(dp(8));sourceRow.addView(mine,mp);panel.addView(sourceRow);spacer(panel,10);
+        List<String> categories=new ArrayList<>();categories.add("Todas as categorias");
+        java.util.Set<String> ids=new java.util.LinkedHashSet<>();
+        for(MobileTemplates.Template t:MobileTemplates.builtins(goals))ids.add(categoryCatalog().resolve(t.category));
+        for(MobileTemplates.Template t:personal)ids.add(categoryCatalog().resolve(t.category));
+        List<String> sorted=new ArrayList<>(ids);sorted.sort(java.util.Comparator.comparing(id->MobilePlanning.normalize(categoryLabel(id))));categories.addAll(sorted);
+        android.widget.Spinner cat=categoryDropdown(panel,"Categoria",categories,0);
+        TextView count=text("",14,palette.muted,true);panel.addView(count);spacer(panel,8);
+        LinearLayout rows=column();ScrollView result=dialogScroll(rows);result.setFillViewport(true);panel.addView(result,new LinearLayout.LayoutParams(-1,0,1));
+        final Runnable[] render={null};
+        render[0]=()->{
+            int position=cat.getSelectedItemPosition();String category=position<=0?"":categories.get(position);
+            List<MobileTemplates.Template> found=MobileTemplates.search(personal,onlyPersonal[0],category,search.getText().toString(),categoryCatalog()::resolve,this::categoryLabel,goals);
+            editorMode(all,!onlyPersonal[0]);editorMode(mine,onlyPersonal[0]);
+            count.setText(found.size()+updateText(found.size()==1?" modelo encontrado":" modelos encontrados",found.size()==1?" template found":" templates found"));
+            rows.removeAllViews();
+            if(found.isEmpty()){rows.addView(text(updateText("Nenhum modelo encontrado. Altere os filtros ou salve um modelo no formulário.","No templates found. Change filters or save a template from the form."),14,palette.muted,false));return;}
+            int shown=Math.min(found.size(),limit[0]);
+            for(int i=0;i<shown;i++){
+                MobileTemplates.Template t=found.get(i);
+                LinearLayout c=card();c.addView(categoryRow(t.category,categoryLabel(t.category)+(t.personal?updateText(" · Pessoal"," · Personal"):""),13));spacer(c,8);
+                c.addView(text(t.title(isEnglishUi()),17,palette.text,true));spacer(c,4);if(goals){c.addView(text(t.target+updateText(" pomodoros · "," pomodoros · ")+tr(MobilePlanning.periodLabel(t.period)),13,palette.accent,true));spacer(c,5);}
+                if(!t.description(isEnglishUi()).isEmpty()){TextView description=text(t.description(isEnglishUi()),14,palette.muted,false);description.setMaxLines(3);description.setEllipsize(android.text.TextUtils.TruncateAt.END);c.addView(description);spacer(c,8);}
+                LinearLayout actions=new LinearLayout(this);TextView use=action(updateText("Usar modelo","Use template"),true,()->useModel.accept(t));actions.addView(use,new LinearLayout.LayoutParams(0,-2,2));
+                if(t.personal){
+                    TextView delete=action(tr("Excluir"),false,()->new AlertDialog.Builder(this).setTitle(updateText("Excluir modelo pessoal?","Delete personal template?")).setMessage(t.title)
+                        .setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Excluir"),(d,w)->{
+                            try{templates(goals).remove(t.id);personal.removeIf(x->x.id.equals(t.id));render[0].run();}
+                            catch(java.io.IOException ex){Toast.makeText(this,updateText("Não foi possível excluir o modelo.","Could not delete template."),Toast.LENGTH_LONG).show();}
+                        }).show());
+                    LinearLayout.LayoutParams dp=new LinearLayout.LayoutParams(0,-2,1);dp.setMarginStart(dp(8));actions.addView(delete,dp);
+                }
+                c.addView(actions);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.bottomMargin=dp(10);rows.addView(c,lp);
+            }
+            if(shown<found.size())rows.addView(action(updateText("Mostrar mais modelos","Show more templates"),false,()->{int y=result.getScrollY();limit[0]+=20;render[0].run();result.post(()->result.scrollTo(0,y));}));
+        };
+        Runnable reset=()->{limit[0]=20;render[0].run();result.scrollTo(0,0);};
+        all.setOnClickListener(v->{onlyPersonal[0]=false;reset.run();});mine.setOnClickListener(v->{onlyPersonal[0]=true;reset.run();});
+        cat.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+            public void onNothingSelected(android.widget.AdapterView<?> parent){}
+            public void onItemSelected(android.widget.AdapterView<?> parent,View v,int position,long id){reset.run();}
+        });
+        search.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence t,int start,int count,int after){}
+            public void onTextChanged(CharSequence t,int start,int before,int count){reset.run();}
+            public void afterTextChanged(android.text.Editable t){}
+        });
+        render[0].run();panel.requestFocus();return panel;
+    }
+    private LinearLayout taskEditorSection(LinearLayout form,String title){
+        LinearLayout section=card();section.addView(text(title,16,palette.text,true));spacer(section,12);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.bottomMargin=dp(12);form.addView(section,lp);return section;
+    }
+    private EditText taskEditorField(LinearLayout parent,String label,String hint,String value,int limit,boolean multiline){
+        parent.addView(text(label,13,palette.muted,true));spacer(parent,6);
+        EditText input=new EditText(this);input.setTextSize(15);input.setTextColor(palette.text);input.setHintTextColor(palette.muted);
+        input.setSingleLine(!multiline);input.setInputType(InputType.TYPE_CLASS_TEXT|(multiline?InputType.TYPE_TEXT_FLAG_MULTI_LINE:0)|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setGravity(multiline?Gravity.TOP|Gravity.START:Gravity.CENTER_VERTICAL|Gravity.START);
+        if(multiline){input.setMinLines(3);input.setMaxLines(6);}
+        input.setMinimumHeight(dp(48));input.setPadding(dp(12),dp(10),dp(12),dp(10));
+        input.setBackground(shape(palette.bg,12,palette.border));
+        input.setOnFocusChangeListener((v,focused)->input.setBackground(shape(palette.bg,12,focused?palette.accent:palette.border)));
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(limit)});input.setHint(hint);input.setText(value);
+        input.setContentDescription(label);parent.addView(input,new LinearLayout.LayoutParams(-1,-2));spacer(parent,10);return input;
+    }
+    private void setPreparedLink(String goal,String task){
+        preparedGoal=goal;preparedTask=task;prefs.edit().putString("focus.prepared.goal",goal).putString("focus.prepared.task",task).apply();
+    }
+    private int plannedMinutes(boolean rest){return MobileFocusPlan.effectiveMinutes(rest,rest?restOverride:focusOverride,duration(rest));}
+    private void setPlannedMinutes(boolean rest,int value){if(rest)restOverride=value;else focusOverride=value;}
+    private MobileFocusPlan.Display focusDisplay(){boolean rest=prepareRest();return new MobileFocusPlan.Display(activeFocus,rest,activeFocus==null?plannedMinutes(rest):activeFocus.minutes,MobileTime.now(this));}
+    private String focusStatus(MobileFocusPlan.Display d){
+        switch(d.state){
+            case READY:return updateText("PRONTO","READY");
+            case WAITING:return updateText("AGUARDANDO CONCLUSÃO","WAITING FOR COMPLETION");
+            case PAUSED:return updateText("PAUSADO","PAUSED");
+            default:return d.rest?updateText("DESCANSANDO","ON BREAK"):updateText("EM FOCO","FOCUSING");
+        }
+    }
+    private void updateDashboardFocus(){
+        if(dashboardLive==null||activeFocus==null)return;
+        MobileFocusPlan.Display d=focusDisplay();dashboardLive.setText(MobileFocus.display(d.remaining));dashboardLive.setContentDescription(focusStatus(d)+", "+MobileFocus.display(d.remaining));
+    }
+    private void updateDial(){
+        if(focusDial==null)return;
+        MobileFocusPlan.Display d=focusDisplay();focusDial.update(d.remaining,d.total,focusStatus(d),updateText("TEMPO RESTANTE","TIME REMAINING"));
+        if(focusElapsed!=null)focusElapsed.setText(updateText("Decorrido: ","Elapsed: ")+MobileFocus.display(d.elapsed())+" / "+MobileFocus.display(d.total)+" · "+d.percent()+"%");
+        if(focusToggle!=null){
+            focusToggle.setText(d.state==MobileFocusPlan.State.WAITING?updateText("Aguardando conclusão","Waiting for completion"):d.state==MobileFocusPlan.State.PAUSED?updateText("Continuar","Resume"):updateText("Pausar","Pause"));
+            for(TextView control:new TextView[]{focusToggle,focusReset,focusCancel})if(control!=null){control.setEnabled(d.controlsEnabled());control.setAlpha(d.controlsEnabled()?1f:.45f);}
+        }
+    }
+    /** Ask only within Foco, once per successfully completed linked interval. */
+    private MobileTaskCompletion.Offer pendingTaskCompletion(){
+        if(!storageOk||activeFocus!=null||localMaintenance||SNAPSHOT_BUSY.get())return null;
+        try{
+            MobileTaskCompletion.Offer offer=database.focusTaskOffer();
+            return offer!=null&&!offer.sessionId.equals(prefs.getString("focus.task.answer",""))?offer:null;
+        }catch(RuntimeException error){android.util.Log.e("FocusFlow","Task completion unavailable",error);return null;}
+    }
+    private void focusTaskQuestion(MobileTaskCompletion.Offer offer){
+        LinearLayout question=card();question.addView(text(updateText("Pomodoro concluído","Pomodoro completed"),13,palette.accent,true));spacer(question,6);
+        question.addView(text(updateText("Terminou a tarefa?","Did you finish the task?"),20,palette.text,true));spacer(question,5);
+        question.addView(text(offer.title,15,palette.muted,false));spacer(question,12);
+        question.addView(action(updateText("Concluir tarefa","Complete task"),true,()->answerFocusTask(offer,true)));spacer(question,8);
+        question.addView(action(updateText("Mais pomodoros","More pomodoros"),false,()->answerFocusTask(offer,false)));addCard(question);
+    }
+    private void answerFocusTask(MobileTaskCompletion.Offer expected,boolean complete){
+        if(page!=MobilePage.FOCUS||activeFocus!=null||localMaintenance||SNAPSHOT_BUSY.get())return;
+        MobileTaskCompletion.Offer current=pendingTaskCompletion();
+        if(current==null||!current.matches(expected.sessionId,expected.taskId)){refreshKeepScroll();return;}
+        try{
+            if(complete){
+                if(!database.completeFocusTask(expected.sessionId,expected.taskId)){refreshKeepScroll();return;}
+                if(preparedTask.equals(expected.taskId))setPreparedLink(preparedGoal,"");
+                Toast.makeText(this,updateText("Tarefa concluída","Task completed"),Toast.LENGTH_SHORT).show();kickSync();
+            }else{
+                for(MobileData.Entity task:records)if(MobileData.TASK.equals(task.type)&&expected.taskId.equals(task.id)&&MobilePlanningCalendar.focusEligible(task,records)){
+                    setPreparedLink(task.field("goal"),task.id);break;
+                }
+            }
+            prefs.edit().putString("focus.task.answer",expected.sessionId).apply();
+            refreshKeepScroll();
+        }catch(RuntimeException ex){saveError();}
+    }
+    private void focus(){
+        if(!storageOk){storageError();return;}
+        MobileTaskCompletion.Offer completion=pendingTaskCompletion();if(completion!=null)focusTaskQuestion(completion);
+        boolean rest=activeFocus==null?prepareRest():activeFocus.rest();LinearLayout c=card();c.setGravity(Gravity.CENTER_HORIZONTAL);
+        if(activeFocus==null){
+            LinearLayout modes=new LinearLayout(this);choice(modes,updateText("Foco","Focus"),!rest,()->{prefs.edit().putBoolean("next_rest",false).apply();refreshKeepScroll();});choice(modes,updateText("Descanso","Break"),rest,()->{prefs.edit().putBoolean("next_rest",true).apply();refreshKeepScroll();});c.addView(modes);
+        }else c.addView(text(rest?updateText("Sessão de descanso","Break session"):updateText("Sessão de foco","Focus session"),16,palette.accent,true));
+        focusDial=new FocusDial(this,palette);c.addView(focusDial,new LinearLayout.LayoutParams(-1,dp(270)));
+        focusElapsed=text("",13,palette.muted,false);focusElapsed.setGravity(Gravity.CENTER);c.addView(focusElapsed);spacer(c,12);
+        MobileFocusPlan plan=new MobileFocusPlan(records,preparedGoal,preparedTask);
+        if(activeFocus==null){
+            if(!rest){
+                String target=(!plan.goalValid?updateText("Objetivo indisponível","Goal unavailable"):plan.goal==null?updateText("Sem objetivo","No goal"):plan.goal.field("name"))+" · "+(!plan.taskValid?updateText("Tarefa indisponível","Task unavailable"):plan.task==null?updateText("Sem tarefa","No task"):plan.task.field("title"));
+                TextView hint=text(target,14,palette.muted,false);hint.setGravity(Gravity.CENTER);c.addView(hint);spacer(c,8);
+            }else{c.addView(text(updateText("O descanso não conta como pomodoro.","Breaks do not count as pomodoros."),13,palette.muted,false));spacer(c,8);}
+            TextView start=action(rest?updateText("Iniciar descanso","Start break"):updateText("Iniciar foco","Start focus"),true,()->startPreparedFocus(rest));
+            boolean allowed=rest||(plan.valid()&&completion==null);start.setEnabled(allowed);start.setAlpha(allowed?1f:.5f);c.addView(start,new LinearLayout.LayoutParams(-1,-2));
+            if(!allowed){spacer(c,8);c.addView(text(completion!=null?updateText("Responda sobre a tarefa antes do próximo foco.","Answer about the task before the next focus."):updateText("A seleção mudou. Escolha novamente abaixo.","The selection changed. Choose again below."),13,palette.muted,false));}
+        }else{
+            MobileFocus f=activeFocus;
+            if(!rest){TextView linked=text((f.taskName.isEmpty()?updateText("Sem tarefa","No task"):f.taskName)+" · "+(f.goalName.isEmpty()?updateText("Sem objetivo","No goal"):f.goalName),14,palette.muted,false);linked.setGravity(Gravity.CENTER);c.addView(linked);spacer(c,10);}
+            focusToggle=action("",true,()->toggleActiveFocus(f.interval));c.addView(focusToggle,new LinearLayout.LayoutParams(-1,-2));spacer(c,8);
+            LinearLayout controls=new LinearLayout(this);
+            focusReset=action(updateText("Reiniciar","Reset"),false,()->endFocusDialog(f.interval,true));controls.addView(focusReset,new LinearLayout.LayoutParams(0,-2,1));
+            focusCancel=action(updateText("Cancelar","Cancel"),false,()->endFocusDialog(f.interval,false));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);lp.setMarginStart(dp(8));controls.addView(focusCancel,lp);c.addView(controls);
+        }
+        updateDial();addCard(c);
+        if(activeFocus==null){if(!rest)focusPreparation(plan);focusDurations(rest);}
+        else if(!rest&&!activeFocus.goal.isEmpty()){
+            for(MobileData.Entity g:records)if(!g.deleted()&&MobileData.GOAL.equals(g.type)&&g.id.equals(activeFocus.goal)){focusGoalSummary(g);break;}
+        }
+        companion();
+
+    }
+    private void focusPreparation(MobileFocusPlan plan){
+        LinearLayout c=card();c.addView(text(updateText("Preparar sessão","Prepare session"),18,palette.text,true));spacer(c,8);
+        c.addView(text(updateText("Objetivo (opcional)","Goal (optional)"),13,palette.muted,true));
+        c.addView(action(!plan.goalValid?updateText("Escolher novamente","Choose again"):plan.goal==null?updateText("Sem objetivo · selecionar","No goal · select"):plan.goal.field("name")+"  ›",false,()->focusChooseGoal(plan)));spacer(c,8);
+        c.addView(text(updateText("Tarefa (opcional)","Task (optional)"),13,palette.muted,true));
+        TextView task=action(!plan.taskValid?updateText("Escolher novamente","Choose again"):plan.task==null?updateText("Sem tarefa · selecionar","No task · select"):plan.task.field("title")+"  ›",false,()->focusChooseTask(plan));
+        task.setEnabled(plan.goalValid);task.setAlpha(task.isEnabled()?1f:.5f);c.addView(task);addCard(c);
+        if(plan.goal!=null)focusGoalSummary(plan.goal);
+    }
+    private void focusGoalSummary(MobileData.Entity goal){
+        MobileGoalDetails details=new MobileGoalDetails(goal,records,MobileHistory.sessions(records),stats.today,ZoneId.systemDefault());
+        LinearLayout c=card();dashboardSection(c,updateText("Meta do objetivo","Goal target"),updateText("Detalhes","Details"),()->{dashboardPlanning(true,false);openGoalDetails(goal.id);});
+        c.addView(categoryRow(goal.field("category"),categoryLabel(goal.field("category")),13));spacer(c,6);c.addView(text(goal.field("name"),17,palette.text,true));spacer(c,8);
+        goalProgressBlock(c,details,stats.today,false);spacer(c,6);c.addView(text(details.doneTasks+" / "+details.tasks.size()+updateText(" tarefas concluídas"," tasks completed"),13,palette.muted,false));addCard(c);
+    }
+    private void focusChooseGoal(MobileFocusPlan plan){
+        List<String> names=new ArrayList<>();names.add(updateText("Sem objetivo","No goal"));for(MobileData.Entity g:plan.goals)names.add(g.field("name")+" · "+categoryLabel(g.field("category")));
+        new AlertDialog.Builder(this).setTitle(updateText("Selecionar objetivo","Select goal")).setItems(names.toArray(new String[0]),(d,i)->{
+            if(activeFocus!=null)return;String id=i==0?"":plan.goals.get(i-1).id;
+            setPreparedLink(id,id.equals(preparedGoal)?preparedTask:"");refreshKeepScroll();
+        }).setNegativeButton(tr("Cancelar"),null).show();
+    }
+    private void focusChooseTask(MobileFocusPlan plan){
+        List<String> names=new ArrayList<>();names.add(updateText("Sem tarefa","No task"));for(MobileData.Entity t:plan.tasks)names.add(t.field("title")+(t.field("due").isEmpty()?"":" · "+goalDate(LocalDate.parse(t.field("due")))));
+        String expected=preparedGoal;
+        new AlertDialog.Builder(this).setTitle(updateText("Selecionar tarefa","Select task")).setItems(names.toArray(new String[0]),(d,i)->{
+            if(activeFocus!=null||!expected.equals(preparedGoal))return;setPreparedLink(preparedGoal,i==0?"":plan.tasks.get(i-1).id);refreshKeepScroll();
+        }).setNegativeButton(tr("Cancelar"),null).show();
+    }
+    private void focusDurations(boolean rest){
+        LinearLayout c=card();c.addView(text(updateText("Duração desta sessão","Session duration"),18,palette.text,true));spacer(c,6);
+        c.addView(text(plannedMinutes(rest)+" min · "+((rest?restOverride:focusOverride)==0?updateText("Padrão","Default"):updateText("Personalizada","Custom")),14,palette.muted,false));spacer(c,8);
+        LinearLayout presets=new LinearLayout(this);int[] values=rest?new int[]{5,10,15}:new int[]{25,50,90};
+        for(int value:values)choice(presets,value+" min",plannedMinutes(rest)==value,()->{if(activeFocus==null){setPlannedMinutes(rest,value);refreshKeepScroll();}});c.addView(presets);spacer(c,8);
+        LinearLayout actions=new LinearLayout(this);choice(actions,updateText("Personalizar","Custom"),false,()->focusCustomDuration(rest));choice(actions,updateText("Usar padrão","Use default"),false,()->{if(activeFocus==null){setPlannedMinutes(rest,0);refreshKeepScroll();}});c.addView(actions);spacer(c,8);
+        c.addView(action(updateText("Ajustar durações padrão","Edit default durations"),false,this::durationDialog));spacer(c,6);
+        c.addView(text(updateText("A duração personalizada vale somente para o próximo intervalo; não altera as configurações compartilhadas.","Custom duration applies only to the next interval and does not change shared settings."),12,palette.muted,false));addCard(c);
+    }
+    private void focusCustomDuration(boolean rest){
+        LinearLayout form=dialogFields();EditText field=field(form,(rest?"1–60":"1–180")+" min",Integer.toString(plannedMinutes(rest)),3,false);field.setInputType(InputType.TYPE_CLASS_NUMBER);
+        AlertDialog d=new AlertDialog.Builder(this).setTitle(updateText("Duração personalizada","Custom duration")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Aplicar"),null).create();d.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{try{int n=Integer.parseInt(field.getText().toString().trim());if(!MobileFocusPlan.validMinutes(rest,n))throw new IllegalArgumentException();if(activeFocus!=null){d.dismiss();return;}setPlannedMinutes(rest,n);d.dismiss();refreshKeepScroll();}catch(RuntimeException e){field.setError(updateText("Informe uma duração válida.","Enter a valid duration."));}});
+    }
+    private void durationDialog(){
+        if(pairState!=null&&pairState.paired&&prefs.getBoolean("auto_sync",false)){new AlertDialog.Builder(this).setTitle(updateText("Duração compartilhada","Shared durations")).setMessage(updateText("Com a sincronização ativa, ajuste as durações padrão nas configurações do PC. Você pode personalizar apenas o próximo intervalo no celular.","When sync is enabled, edit defaults on the PC. You can customize just the next interval on mobile.")).setPositiveButton("OK",null).show();return;}
+        LinearLayout form=dialogFields();EditText focus=field(form,updateText("Foco","Focus")+" (1–180 min)",Integer.toString(duration(false)),3,false);focus.setInputType(InputType.TYPE_CLASS_NUMBER);EditText rest=field(form,updateText("Descanso","Break")+" (1–60 min)",Integer.toString(duration(true)),2,false);rest.setInputType(InputType.TYPE_CLASS_NUMBER);
+        AlertDialog d=new AlertDialog.Builder(this).setTitle(updateText("Durações padrão","Default durations")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Salvar"),null).create();d.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{try{int f=Integer.parseInt(focus.getText().toString().trim()),r=Integer.parseInt(rest.getText().toString().trim());if(!MobileFocusPlan.validMinutes(false,f)||!MobileFocusPlan.validMinutes(true,r))throw new IllegalArgumentException();if(activeFocus!=null){d.dismiss();return;}if(pairState!=null&&pairState.paired&&prefs.getBoolean("auto_sync",false)){d.dismiss();durationDialog();return;}prefs.edit().putInt("focus_minutes",f).putInt("rest_minutes",r).apply();d.dismiss();refreshKeepScroll();}catch(RuntimeException e){Toast.makeText(this,updateText("Confira as durações.","Check the durations."),Toast.LENGTH_SHORT).show();}});
+    }
+    private void playPlannedTask(String id){
+        if(activeFocus!=null||!storageOk||localMaintenance||SNAPSHOT_BUSY.get())return;
+        try{
+            MobileFocusPlan selected=MobileFocusPlan.forTask(database.snapshot(),id);
+            setPreparedLink(selected.task.field("goal"),selected.task.id);
+            prefs.edit().putBoolean("next_rest",false).apply();
+            go(MobilePage.FOCUS);
+            // Navigation reloads the current focus head. The existing start path
+            // revalidates the selection and completion question, then journals
+            // exactly one START using the configured focus duration.
+            if(activeFocus==null&&preparedTask.equals(id))startPreparedFocus(false);
+        }catch(RuntimeException ex){Toast.makeText(this,updateText("Tarefa indisponível para foco.","Task unavailable for focus."),Toast.LENGTH_SHORT).show();refreshKeepScroll();}
+    }
+    private void startPreparedFocus(boolean rest){
+        if(activeFocus!=null||!storageOk||localMaintenance||SNAPSHOT_BUSY.get())return;
+        if(!rest&&pendingTaskCompletion()!=null){refreshKeepScroll();return;}
+        try{
+            MobileFocusPlan plan=new MobileFocusPlan(database.snapshot(),preparedGoal,preparedTask);
+            Instant now=MobileTime.now(this);MobileFocus f=MobileFocusPlan.start(rest,plannedMinutes(rest),now,plan);
+            database.focusChange(focusVersion(),f,now);setPlannedMinutes(rest,0);prefs.edit().putBoolean("next_rest",rest).apply();refreshKeepScroll();kickSync();
+        }catch(RuntimeException e){new AlertDialog.Builder(this).setTitle(updateText("Não foi possível iniciar","Could not start")).setMessage(updateText("Os dados podem ter mudado. Confira a seleção e tente novamente.","Data may have changed. Check the selection and try again.")).setPositiveButton("OK",null).show();refreshKeepScroll();}
+    }
+    private void toggleActiveFocus(String expected){
+        if(activeFocus==null||!expected.equals(activeFocus.interval)||!storageOk||localMaintenance||SNAPSHOT_BUSY.get())return;
+        try{MobileFocus f=activeFocus;Instant now=MobileTime.now(this);
+            if(f.remainingAt(now)==0){if(!finishCurrentFocus(f,now))return;}else database.focusChange(focusVersion(),f.toggle(now),now);
+            refreshKeepScroll();kickSync();
+        }catch(RuntimeException e){refreshKeepScroll();saveError();}
+    }
+    private boolean finishCurrentFocus(MobileFocus f,Instant now){
+        if(!database.mayFinishFocus(focusVersion())){Toast.makeText(this,updateText("Aguardando conclusão no dispositivo de origem.","Waiting for completion on the originating device."),Toast.LENGTH_SHORT).show();updateDial();return false;}
+        database.focusEnd(focusVersion(),true,now);prefs.edit().putBoolean("next_rest",!f.rest()).apply();MobileTimerAlerts.completed(this,f);return true;
+    }
+    private void endFocusDialog(String expected,boolean reset){
+        new AlertDialog.Builder(this).setTitle(reset?updateText("Reiniciar intervalo?","Reset interval?"):updateText("Cancelar sessão?","Cancel session?"))
+            .setMessage(reset?updateText("O intervalo incompleto será descartado. O temporizador voltará ao início, sem registrar pomodoro.","The incomplete interval will be discarded. The timer returns to ready without recording a pomodoro."):updateText("A sessão incompleta não será contabilizada.","The incomplete session will not be counted."))
+            .setNegativeButton(tr("Voltar"),null).setPositiveButton(reset?updateText("Reiniciar","Reset"):updateText("Cancelar sessão","Cancel session"),(d,w)->{
+                if(activeFocus==null||!expected.equals(activeFocus.interval)||!storageOk||localMaintenance||SNAPSHOT_BUSY.get())return;
+                try{MobileFocus f=activeFocus;Instant now=MobileTime.now(this);
+                    if(f.running()&&f.remainingAt(now)==0){if(!finishCurrentFocus(f,now))return;}
+                    else{database.focusEnd(focusVersion(),false,now);prefs.edit().putBoolean("next_rest",f.rest()).apply();if(reset){setPlannedMinutes(f.rest(),f.minutes);if(!f.rest())setPreparedLink(f.goal,f.task);}}
+                    refreshKeepScroll();kickSync();
+                }catch(RuntimeException e){refreshKeepScroll();saveError();}
+            }).show();
+    }
+
+    private String historyRangeLabel(MobileHistoryBrowser.Range range){
+        switch(range){
+            case ALL:return updateText("Todos os períodos","All periods");
+            case DAY:return updateText("Dia","Day");
+            case YESTERDAY:return updateText("Ontem","Yesterday");
+            case WEEK:return updateText("Semana","Week");
+            case MONTH:return updateText("Mês","Month");
+            case YEAR:return updateText("Ano","Year");
+            case LAST_7:return updateText("Últimos 7 dias","Last 7 days");
+            case LAST_30:return updateText("Últimos 30 dias","Last 30 days");
+            default:return updateText("Personalizado","Custom range");
+        }
+    }
+    private void clearHistoryFilters(){historyRange=MobileHistoryBrowser.Range.ALL;historyAnchor=null;historyFrom=null;historyTo=null;historyGoal=null;historyCategory=null;historyQuery="";historyPage=0;}
     private void history(){
-        heading(tr("Histórico e estatísticas"),"Acompanhe seu tempo de foco e sua evolução.");if(!storageOk){storageError();return;}
-        ZoneId zone=ZoneId.systemDefault();LocalDate today=LocalDate.now(zone),anchor=historyAnchor==null?today:historyAnchor;
-        LocalDate from=historyPeriod.start(anchor),until=historyPeriod.end(anchor);
-        List<MobileData.Entity> all=MobileHistory.sessions(records);
-        List<MobileData.Entity> filtered=MobileHistory.filter(all,from,until,zone,historyQuery,historyGoal);
-        LinearLayout filters=card();filters.addView(text("Período · "+historyPeriod.label,17,palette.text,true));spacer(filters,5);
-        filters.addView(text(fullDate(from)+" – "+fullDate(until.minusDays(1)),14,palette.muted,false));spacer(filters,8);
-        LinearLayout move=new LinearLayout(this);choice(move,tr("‹ Anterior"),false,()->{historyAnchor=historyPeriod.move(anchor,-1);historyPage=0;refreshKeepScroll();});choice(move,"Atual",historyAnchor==null,()->{historyAnchor=null;historyPage=0;refreshKeepScroll();});choice(move,"Próximo ›",false,()->{LocalDate next=historyPeriod.move(anchor,1);if(!historyPeriod.start(next).isAfter(today)){historyAnchor=next;historyPage=0;refreshKeepScroll();}});filters.addView(move);spacer(filters,8);
-        filters.addView(text((historyQuery.isEmpty()?"Sem busca":historyQuery)+" · "+(historyGoal==null?"Todos os objetivos":historyGoal.isEmpty()?"Sem objetivo":historyGoalLabel(all,historyGoal)),12,palette.muted,false));spacer(filters,8);
-        LinearLayout buttons=new LinearLayout(this);choice(buttons,tr("Filtrar"),false,()->historyFilter(all));choice(buttons,tr("Limpar"),false,()->{historyQuery="";historyGoal=null;historyPeriod=MobileHistory.Period.LAST_7;historyAnchor=null;historyPage=0;refreshKeepScroll();});filters.addView(buttons);addCard(filters);
-        MobileHistory.Total total=MobileHistory.total(filtered,zone);LinearLayout r=new LinearLayout(this);metric(r,"Tempo de foco",resourceId("drawable","ff_focus"),duration(total.minutes));metric(r,"Pomodoros",resourceId("drawable","ff_chart"),Long.toString(total.count));content.addView(r);spacer(content,12);
-        LinearLayout r2=new LinearLayout(this);metric(r2,"Dias ativos no período",resourceId("drawable","ff_calendar"),Integer.toString(total.dates.size()));metric(r2,"Sequência atual (geral)",resourceId("drawable","ff_chart"),stats.streak+" d");content.addView(r2);spacer(content,14);
-        historyChart(filtered,from,until,zone);consistency(all,today,zone);
-        goalStatistics(all,filtered,today,zone);
-        int pages=MobileHistory.pages(filtered.size(),HISTORY_PAGE_SIZE);historyPage=Math.max(0,Math.min(historyPage,pages-1));
-        section("Sessões concluídas · "+filtered.size());
-        if(filtered.isEmpty())infoCard(tr("Nenhuma sessão no período"),"Conclua uma sessão de foco ou altere os filtros.",resourceId("drawable","ff_history"),null,null);
-        else {int first=historyPage*HISTORY_PAGE_SIZE,last=Math.min(filtered.size(),first+HISTORY_PAGE_SIZE);for(int i=first;i<last;i++)historySession(filtered.get(i),zone);if(pages>1){LinearLayout c=card();c.addView(text("Página "+(historyPage+1)+" de "+pages+" · "+(first+1)+"–"+last+" de "+filtered.size(),14,palette.text,true));spacer(c,8);LinearLayout row=new LinearLayout(this);choice(row,tr("‹ Anterior"),false,()->{if(historyPage>0){historyPage--;refreshHistoryPage();}});choice(row,tr("Próxima ›"),false,()->{if(historyPage+1<pages){historyPage++;refreshHistoryPage();}});c.addView(row);addCard(c);}}
+        historyListHeader=null;
+        if(!storageOk){storageError();return;}
+        ZoneId zone=ZoneId.systemDefault();LocalDate today=stats.today;
+        if(historyCategory!=null)historyCategory=categoryCatalog().resolve(historyCategory);
+        MobileHistoryBrowser view=new MobileHistoryBrowser(records,historyRange,historyAnchor,historyFrom,historyTo,today,zone,historyQuery,historyGoal,historyCategory,categoryCatalog()::resolve,this::categoryLabel,historyPage,historyPageSize);
+        historyPage=view.page;historyPageSize=view.size;
+        LinearLayout filters=card();filters.addView(text(historyRangeLabel(historyRange),18,palette.text,true));spacer(filters,5);
+        if(view.window.valid&&view.window.from!=null)filters.addView(text(analyticsDates(view.window.from,view.window.until),14,palette.muted,false));
+        if(historyRange.period!=null){
+            spacer(filters,8);LinearLayout nav=new LinearLayout(this);nav.setGravity(Gravity.CENTER_VERTICAL);
+            TextView back=action("‹",false,()->{historyAnchor=historyRange.period.move(view.window.anchor,-1);historyPage=0;refreshKeepScroll();});back.setContentDescription(updateText("Período anterior","Previous period"));nav.addView(back,new LinearLayout.LayoutParams(dp(48),-2));
+            TextView current=action(updateText("Período atual","Current period"),false,()->{historyAnchor=null;historyPage=0;refreshKeepScroll();});LinearLayout.LayoutParams middle=new LinearLayout.LayoutParams(0,-2,1);middle.setMargins(dp(8),0,dp(8),0);nav.addView(current,middle);
+            TextView next=action("›",false,()->{LocalDate n=historyRange.period.move(view.window.anchor,1);historyAnchor=n.isAfter(today)?null:n;historyPage=0;refreshKeepScroll();});next.setContentDescription(updateText("Próximo período","Next period"));next.setEnabled(view.window.canNext(today));next.setAlpha(next.isEnabled()?1f:.4f);nav.addView(next,new LinearLayout.LayoutParams(dp(48),-2));filters.addView(nav);
+        }
+        spacer(filters,8);
+        filters.addView(text(historyGoal==null?updateText("Todos os objetivos","All goals"):historyGoal.isEmpty()?updateText("Sem objetivo","No goal"):historyGoalLabel(view.all,historyGoal),13,palette.muted,false));
+        filters.addView(categoryRow(historyCategory==null?MobileCategories.NONE:historyCategory,historyCategory==null?updateText("Todas as categorias","All categories"):categoryLabel(historyCategory),13));
+        if(!historyQuery.isEmpty())filters.addView(text(updateText("Busca: ","Search: ")+historyQuery,13,palette.muted,false));spacer(filters,8);
+        LinearLayout buttons=new LinearLayout(this);choice(buttons,updateText("Filtrar","Filter"),false,()->historyFilter(view.all,today,zone));choice(buttons,updateText("Limpar","Clear"),false,()->{clearHistoryFilters();refreshKeepScroll();});filters.addView(buttons);addCard(filters);
+        LinearLayout summary=new LinearLayout(this);metric(summary,updateText("Pomodoros","Pomodoros"),resourceId("drawable","ff_focus"),Long.toString(view.total.count));metric(summary,updateText("Tempo de foco","Focus time"),resourceId("drawable","ff_chart"),duration(view.total.minutes));content.addView(summary);spacer(content,10);
+        LinearLayout metrics=new LinearLayout(this);metric(metrics,updateText("Média por sessão","Average session"),resourceId("drawable","ff_focus"),view.total.count==0?"—":view.average()+" min");metric(metrics,updateText("Dias ativos","Active days"),resourceId("drawable","ff_calendar"),Integer.toString(view.total.dates.size()));content.addView(metrics);spacer(content,10);
+
+        LinearLayout listHeader=card();historyListHeader=listHeader;listHeader.addView(text(updateText("Sessões concluídas","Completed sessions"),18,palette.text,true));spacer(listHeader,4);
+        listHeader.addView(text(view.entries.size()+updateText(" registros encontrados"," matching records"),13,palette.muted,false));spacer(listHeader,8);
+        LinearLayout sizes=new LinearLayout(this);for(int size:MobileHistoryBrowser.SIZES)choice(sizes,Integer.toString(size),size==historyPageSize,()->{historyPageSize=size;historyPage=0;refreshHistoryList();});
+        listHeader.addView(text(updateText("Registros por página","Records per page"),12,palette.muted,false));spacer(listHeader,4);listHeader.addView(sizes);
+        if(view.pages>1){spacer(listHeader,8);historyPagination(listHeader,view);}addCard(listHeader);
+        if(view.entries.isEmpty()){
+            infoCard(updateText("Nenhuma sessão encontrada","No sessions found"),updateText("Conclua uma sessão ou altere os filtros.","Complete a focus session or change the filters."),resourceId("drawable","ff_history"),null,null);return;
+        }
+        LocalDate last=null;
+        for(MobileHistoryBrowser.Entry entry:view.pageEntries()){
+            if(!entry.day.equals(last)){
+                MobileHistory.Total day=view.daily.get(entry.day);TextView h=text((entry.day.equals(today)?updateText("Hoje","Today")+" · ":entry.day.equals(today.minusDays(1))?updateText("Ontem","Yesterday")+" · ":"")+goalDate(entry.day),17,palette.text,true);
+                h.setPadding(0,dp(6),0,dp(3));content.addView(h);
+                content.addView(text(day.count+updateText(day.count==1?" sessão · ":" sessões · ",day.count==1?" session · ":" sessions · ")+duration(day.minutes),12,palette.muted,false));spacer(content,8);last=entry.day;
+            }
+            historySession(entry,zone);
+        }
+        if(view.pages>1){LinearLayout footer=card();historyPagination(footer,view);addCard(footer);}
     }
-    private void refreshHistoryPage(){render();scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN));}
-    private String historyGoalLabel(List<MobileData.Entity> sessions,String id){for(MobileData.Entity e:records)if(MobileData.GOAL.equals(e.type)&&e.id.equals(id))return e.field("name")+(MobilePlanning.archived(e)?" (arquivado)":"");for(MobileData.Entity e:sessions)if(id.equals(e.field("goal")))return (e.field("goalName").isEmpty()?"Objetivo":e.field("goalName"))+" (histórico)";return "Objetivo indisponível";}
-    private void historyFilter(List<MobileData.Entity> all){
-        LinearLayout form=dialogFields();List<String> periods=new ArrayList<>();for(MobileHistory.Period p:MobileHistory.Period.values())periods.add(p.label);
-        android.widget.Spinner period=dropdown(form,"Período",periods,historyPeriod.ordinal());EditText q=field(form,"Buscar tarefa ou objetivo registrado",historyQuery,160,false);
-        List<String> ids=new ArrayList<>(),names=new ArrayList<>();ids.add(null);names.add("Todos os objetivos");ids.add("");names.add("Sem objetivo");
-        java.util.Set<String> distinct=new java.util.LinkedHashSet<>();for(MobileData.Entity e:records)if(MobileData.GOAL.equals(e.type))distinct.add(e.id);for(MobileData.Entity e:all)if(!e.field("goal").isEmpty())distinct.add(e.field("goal"));if(historyGoal!=null&&!historyGoal.isEmpty())distinct.add(historyGoal);
-        for(String id:distinct){ids.add(id);names.add(historyGoalLabel(all,id));}android.widget.Spinner goal=dropdown(form,"Objetivo",names,ids.indexOf(historyGoal));
-        new AlertDialog.Builder(this).setTitle(tr("Filtrar histórico")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Aplicar"),(d,w)->{MobileHistory.Period next=MobileHistory.Period.values()[period.getSelectedItemPosition()];if(next!=historyPeriod)historyAnchor=null;historyPeriod=next;historyQuery=q.getText().toString();historyGoal=ids.get(goal.getSelectedItemPosition());historyPage=0;refreshKeepScroll();}).show();
+    private void refreshHistoryList(){
+        render();View header=historyListHeader;
+        if(header!=null)scroll.post(()->{if(page==MobilePage.HISTORY&&historyListHeader==header)scroll.scrollTo(0,header.getTop());});
     }
-    private void historyChart(List<MobileData.Entity> filtered,LocalDate from,LocalDate until,ZoneId zone){
-        LinearLayout c=card();c.addView(text(tr("Produtividade no período"),18,palette.text,true));spacer(c,4);c.addView(text("Minutos de foco · filtros aplicados",12,palette.muted,false));spacer(c,14);
-        List<MobileHistory.Bucket> buckets=MobileHistory.buckets(filtered,from,until,zone);long max=1;for(MobileHistory.Bucket b:buckets)max=Math.max(max,b.total.minutes);
-        for(MobileHistory.Bucket b:buckets){LinearLayout label=new LinearLayout(this);String range=shortDate(b.from)+(b.until.equals(b.from.plusDays(1))?"":"–"+shortDate(b.until.minusDays(1)));label.addView(text(range,12,palette.muted,false),new LinearLayout.LayoutParams(0,-2,1));label.addView(text(duration(b.total.minutes)+" · "+b.total.count+" p",12,palette.text,true));c.addView(label);spacer(c,4);progressBar(c,b.total.minutes,max);spacer(c,10);}addCard(c);
+    private void historyPagination(LinearLayout parent,MobileHistoryBrowser view){
+        LinearLayout nav=new LinearLayout(this);nav.setGravity(Gravity.CENTER_VERTICAL);
+        TextView prev=action("‹",false,()->{historyPage=view.page-1;refreshHistoryList();});prev.setContentDescription(updateText("Página anterior","Previous page"));prev.setEnabled(view.page>0);prev.setAlpha(prev.isEnabled()?1f:.4f);nav.addView(prev,new LinearLayout.LayoutParams(dp(48),-2));
+        TextView info=text((view.page+1)+" / "+view.pages+" · "+(view.first+1)+"–"+view.last+updateText(" de "," of ")+view.entries.size(),13,palette.text,true);info.setGravity(Gravity.CENTER);nav.addView(info,new LinearLayout.LayoutParams(0,-2,1));
+        TextView next=action("›",false,()->{historyPage=view.page+1;refreshHistoryList();});next.setContentDescription(updateText("Próxima página","Next page"));next.setEnabled(view.page+1<view.pages);next.setAlpha(next.isEnabled()?1f:.4f);nav.addView(next,new LinearLayout.LayoutParams(dp(48),-2));parent.addView(nav);
     }
+    private String historyGoalLabel(List<MobileData.Entity> sessions,String id){
+        for(MobileData.Entity e:records)if(!e.deleted()&&MobileData.GOAL.equals(e.type)&&e.id.equals(id))return e.field("name")+(MobilePlanning.archived(e)?updateText(" (arquivado)"," (archived)"):"");
+        for(MobileData.Entity e:sessions)if(id.equals(e.field("goal")))return (e.field("goalName").isEmpty()?updateText("Objetivo","Goal"):e.field("goalName"))+updateText(" (histórico)"," (historical)");
+        return updateText("Objetivo indisponível","Unavailable goal");
+    }
+    private void historyFilter(List<MobileData.Entity> all,LocalDate today,ZoneId zone){
+        LinearLayout form=dialogFields();List<String> periods=new ArrayList<>();for(MobileHistoryBrowser.Range r:MobileHistoryBrowser.Range.values())periods.add(historyRangeLabel(r));
+        android.widget.Spinner period=dropdown(form,updateText("Período","Period"),periods,historyRange.ordinal());
+        LocalDate[] dates={historyFrom==null?today.minusDays(29):historyFrom,historyTo==null?today:historyTo};
+        LinearLayout custom=column();custom.addView(text(updateText("Data inicial","Start date"),13,palette.muted,true));
+        TextView start=action(goalDate(dates[0]),false,()->{});start.setOnClickListener(v->historyPickDate(dates[0],today,zone,d->{dates[0]=d;start.setText(goalDate(d));}));custom.addView(start);
+        custom.addView(text(updateText("Data final","End date"),13,palette.muted,true));TextView end=action(goalDate(dates[1]),false,()->{});end.setOnClickListener(v->historyPickDate(dates[1],today,zone,d->{dates[1]=d;end.setText(goalDate(d));}));custom.addView(end);
+        custom.setVisibility(historyRange==MobileHistoryBrowser.Range.CUSTOM?View.VISIBLE:View.GONE);form.addView(custom);
+        period.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+            public void onItemSelected(android.widget.AdapterView<?> parent,View v,int position,long id){custom.setVisibility(MobileHistoryBrowser.Range.values()[position]==MobileHistoryBrowser.Range.CUSTOM?View.VISIBLE:View.GONE);}
+            public void onNothingSelected(android.widget.AdapterView<?> parent){}
+        });
+        EditText q=field(form,updateText("Buscar tarefa, objetivo ou categoria","Search task, goal or category"),historyQuery,160,false);
+        List<String> ids=new ArrayList<>(),names=new ArrayList<>();ids.add(null);names.add(updateText("Todos os objetivos","All goals"));ids.add("");names.add(updateText("Sem objetivo","No goal"));
+        java.util.Set<String> distinct=new java.util.LinkedHashSet<>();for(MobileData.Entity e:records)if(!e.deleted()&&MobileData.GOAL.equals(e.type))distinct.add(e.id);for(MobileData.Entity e:all)if(!e.field("goal").isEmpty())distinct.add(e.field("goal"));if(historyGoal!=null&&!historyGoal.isEmpty())distinct.add(historyGoal);
+        List<String> sorted=new ArrayList<>(distinct);sorted.sort(java.util.Comparator.comparing(id->MobilePlanning.normalize(historyGoalLabel(all,id))));
+        for(String id:sorted){ids.add(id);names.add(historyGoalLabel(all,id));}android.widget.Spinner goal=dropdown(form,updateText("Objetivo","Goal"),names,ids.indexOf(historyGoal));
+        List<String> cats=new ArrayList<>(),catNames=new ArrayList<>();cats.add(null);catNames.add(updateText("Todas as categorias","All categories"));cats.addAll(categoryIds());if(historyCategory!=null&&!cats.contains(historyCategory))cats.add(historyCategory);
+        for(int i=1;i<cats.size();i++)catNames.add(categoryLabel(cats.get(i)));
+        android.widget.Spinner cat=dropdown(form,updateText("Categoria","Category"),catNames,cats.indexOf(historyCategory));
+        TextView error=text("",13,light?0xffad2828:0xffff8585,true);form.addView(error);
+        AlertDialog dlg=new AlertDialog.Builder(this).setTitle(updateText("Filtrar histórico","Filter history")).setView(dialogScroll(form)).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Aplicar"),null).create();
+        dlg.show();dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            MobileHistoryBrowser.Range next=MobileHistoryBrowser.Range.values()[period.getSelectedItemPosition()];
+            if(next==MobileHistoryBrowser.Range.CUSTOM&&!new MobileHistoryBrowser.Window(next,null,dates[0],dates[1],today).valid){error.setText(updateText("Informe um intervalo válido até hoje.","Enter a valid date range ending no later than today."));return;}
+            if(next!=historyRange)historyAnchor=null;
+            historyRange=next;historyFrom=dates[0];historyTo=dates[1];historyQuery=q.getText().toString().trim();historyGoal=ids.get(goal.getSelectedItemPosition());historyCategory=cats.get(cat.getSelectedItemPosition());historyPage=0;dlg.dismiss();refreshKeepScroll();
+        });
+    }
+    private void historyPickDate(LocalDate initial,LocalDate today,ZoneId zone,java.util.function.Consumer<LocalDate> apply){
+        LocalDate d=initial.isAfter(today)?today:initial;
+        android.app.DatePickerDialog picker=new android.app.DatePickerDialog(this,(v,y,m,day)->apply.accept(LocalDate.of(y,m+1,day)),d.getYear(),d.getMonthValue()-1,d.getDayOfMonth());
+        picker.getDatePicker().setMaxDate(today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()-1);picker.show();
+    }
+    private void historySession(MobileHistoryBrowser.Entry entry,ZoneId zone){addCard(historySessionCard(entry,zone,true));}
+    private LinearLayout historySessionCard(MobileHistoryBrowser.Entry entry,ZoneId zone,boolean fullDetails){
+        MobileData.Entity e=entry.session;String task=e.field("taskName"),goal=e.field("goalName");
+        String name=task.isEmpty()?goal:task;if(name.isEmpty())name=updateText("Sessão de foco","Focus session");
+        java.time.ZonedDateTime start=Instant.parse(e.field("start")).atZone(zone),end=Instant.parse(e.field("end")).atZone(zone);
+        DateTimeFormatter time=DateTimeFormatter.ofPattern(isEnglishUi()?"h:mm a":"HH:mm",uiLocale());
+        String started=(start.toLocalDate().equals(entry.day)?"":goalDate(start.toLocalDate())+" ")+start.format(time);
+        LinearLayout c=card();LinearLayout header=new LinearLayout(this);header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout nameBox=column();nameBox.addView(text(name,16,palette.text,true));if(!task.isEmpty()&&!goal.isEmpty())nameBox.addView(text(goal,13,palette.muted,false));
+        header.addView(nameBox,new LinearLayout.LayoutParams(0,-2,1));TextView amount=text(duration(Long.parseLong(e.field("minutes"))),18,palette.accent,true);amount.setPadding(dp(8),0,0,0);header.addView(amount);c.addView(header);spacer(c,8);
+        c.addView(categoryRow(entry.category,categoryLabel(entry.category),13));spacer(c,4);c.addView(text(started+" – "+end.format(time),13,palette.muted,false));
+        if(fullDetails){spacer(c,8);c.addView(action(updateText("Detalhes","Details"),false,()->new AlertDialog.Builder(this).setTitle(updateText("Sessão de foco","Focus session"))
+            .setMessage(updateText("Tarefa: ","Task: ")+(task.isEmpty()?updateText("Sem tarefa","No task"):task)+"\n"+updateText("Objetivo: ","Goal: ")+(goal.isEmpty()?updateText("Sem objetivo","No goal"):goal)+"\n"+updateText("Categoria: ","Category: ")+categoryLabel(entry.category)+"\n"+updateText("Tempo de foco: ","Focus time: ")+duration(Long.parseLong(e.field("minutes")))+"\n"+updateText("Início: ","Start: ")+goalDate(start.toLocalDate())+" "+start.format(time)+"\n"+updateText("Conclusão: ","Completed: ")+goalDate(end.toLocalDate())+" "+end.format(time)).setPositiveButton(tr("Fechar"),null).show()));}
+        return c;
+    }
+
     private void progressBar(LinearLayout parent,long value,long max){LinearLayout track=new LinearLayout(this);track.setBackground(shape(palette.bg,4,palette.border));float ratio=max<=0?0f:(float)Math.max(0,Math.min(1,(double)value/max));if(ratio>0){View fill=new View(this);fill.setBackground(shape(palette.accent,4,0));track.addView(fill,new LinearLayout.LayoutParams(0,-1,ratio));}if(ratio<1)track.addView(new View(this),new LinearLayout.LayoutParams(0,-1,1-ratio));parent.addView(track,new LinearLayout.LayoutParams(-1,dp(9)));}
-    private int heatColor(int level){if(level==0)return palette.bg;float f=new float[]{0,.25f,.47f,.72f,1f}[level];int a=palette.bg,b=palette.accent;return Color.rgb(Math.round(Color.red(a)*(1-f)+Color.red(b)*f),Math.round(Color.green(a)*(1-f)+Color.green(b)*f),Math.round(Color.blue(a)*(1-f)+Color.blue(b)*f));}
-    private double channel(int v){double x=v/255d;return x<=.04045?x/12.92:Math.pow((x+.055)/1.055,2.4);}
-    private int heatText(int color){double luminance=.2126*channel(Color.red(color))+.7152*channel(Color.green(color))+.0722*channel(Color.blue(color));return luminance>.179?Color.BLACK:Color.WHITE;}
-    private void consistency(List<MobileData.Entity> all,LocalDate today,ZoneId zone){
-        LinearLayout c=card();c.addView(text(tr("Consistência"),18,palette.text,true));spacer(c,5);c.addView(text("Atividade geral · toque em um dia para ver as sessões",12,palette.muted,false));spacer(c,8);
-        LinearLayout months=new LinearLayout(this);months.setGravity(Gravity.CENTER_VERTICAL);months.addView(action("‹",false,()->{historyMonth=historyMonth.minusMonths(1);refreshKeepScroll();}),new LinearLayout.LayoutParams(dp(48),-2));TextView month=text(historyMonth.format(DateTimeFormatter.ofPattern("MMMM yyyy",uiLocale())),15,palette.text,true);month.setGravity(Gravity.CENTER);months.addView(month,new LinearLayout.LayoutParams(0,-2,1));months.addView(action("›",false,()->{if(historyMonth.isBefore(java.time.YearMonth.from(today))){historyMonth=historyMonth.plusMonths(1);refreshKeepScroll();}}),new LinearLayout.LayoutParams(dp(48),-2));c.addView(months);spacer(c,8);
-        LinearLayout labels=new LinearLayout(this);for(String day:new String[]{"D","S","T","Q","Q","S","S"}){TextView l=text(day,11,palette.muted,true);l.setGravity(Gravity.CENTER);labels.addView(l,new LinearLayout.LayoutParams(0,-2,1));}c.addView(labels);
-        Map<LocalDate,MobileHistory.Total> byDay=MobileHistory.daily(all,historyMonth,zone);int offset=MobilePlanning.monthOffset(historyMonth),days=historyMonth.lengthOfMonth();long active=0,minutes=0;
-        for(int week=0;week<(offset+days+6)/7;week++){LinearLayout row=new LinearLayout(this);for(int j=0;j<7;j++){int n=week*7+j-offset+1;LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(43),1);lp.setMargins(dp(2),dp(2),dp(2),dp(2));if(n<1||n>days){row.addView(new View(this),lp);continue;}LocalDate day=historyMonth.atDay(n);MobileHistory.Total t=byDay.get(day);long min=t==null?0:t.minutes;int level=MobileHistory.level(min);if(t!=null&&!day.isAfter(today)){active++;minutes+=min;}boolean selected=historyPeriod==MobileHistory.Period.DAY&&day.equals(historyAnchor);int bg=day.isAfter(today)?palette.panel:heatColor(level);TextView cell=text(Integer.toString(n),12,day.isAfter(today)?palette.muted:level==0?palette.text:heatText(bg),true);cell.setGravity(Gravity.CENTER);cell.setBackground(ripple(bg,6,selected?palette.accent:palette.border));cell.setContentDescription(fullDate(day)+": "+min+" minutos, "+(t==null?0:t.count)+" pomodoros");if(!day.isAfter(today)){cell.setFocusable(true);cell.setOnClickListener(v->{historyPeriod=MobileHistory.Period.DAY;historyAnchor=day;historyQuery="";historyGoal=null;historyPage=0;refreshKeepScroll();});}row.addView(cell,lp);}c.addView(row);}
-        spacer(c,8);LinearLayout legend=new LinearLayout(this);legend.setGravity(Gravity.CENTER_VERTICAL);legend.addView(text(tr("Menos"),11,palette.muted,false));for(int i=0;i<5;i++){View swatch=new View(this);swatch.setBackground(shape(heatColor(i),3,palette.border));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(17),dp(17));lp.setMargins(dp(4),0,0,0);legend.addView(swatch,lp);}TextView more=text("  Mais",11,palette.muted,false);legend.addView(more);c.addView(legend);spacer(c,6);c.addView(text("0 · 1–24 · 25–49 · 50–99 · 100+ min",11,palette.muted,false));spacer(c,6);c.addView(text(active+" dias ativos · "+duration(minutes)+" no mês",13,palette.text,true));addCard(c);
+    private int heatColor(int level){
+        // Same five heatmap levels as the corresponding Desktop themes.
+        String[] colors;
+        switch(element){
+            case COSMIC: colors=light?new String[]{"#eae8f5","#c9c0ed","#a291df","#7657c5","#523390"}:new String[]{"#29283f","#49406c","#6854a7","#a18ae6","#e1d1ff"};break;
+            case SNOW: colors=light?new String[]{"#e1edf3","#c1e1ef","#83c3e0","#3c92b8","#176785"}:new String[]{"#24384a","#315a74","#427fa1","#75b8db","#c8efff"};break;
+            case FIRE: colors=light?new String[]{"#fff0e5","#fecba1","#fb923c","#ea580c","#9a3412"}:new String[]{"#3a261f","#6c3520","#a04413","#ea580c","#ffd3a8"};break;
+            default: colors=light?new String[]{"#eee9fc","#d6c4f9","#ad89ef","#8654ed","#6733c7"}:new String[]{"#303545","#534277","#7654b4","#9871e8","#c4a4ff"};break;
+        }
+        return Color.parseColor(colors[level]);
     }
-    private void goalStatistics(List<MobileData.Entity> all,List<MobileData.Entity> filtered,LocalDate today,ZoneId zone){
-        section(tr("Estatísticas por objetivo"));Map<String,List<MobileData.Entity>> groups=new java.util.LinkedHashMap<>();for(MobileData.Entity e:filtered)groups.computeIfAbsent(e.field("goal"),k->new ArrayList<>()).add(e);
-        List<String> ids=new ArrayList<>(groups.keySet());ids.sort((a,b)->Long.compare(MobileHistory.total(groups.get(b),zone).minutes,MobileHistory.total(groups.get(a),zone).minutes));
-        if(ids.isEmpty())infoCard(tr("Sem atividade no período"),"Os pomodoros vinculados aparecerão aqui.",resourceId("drawable","ff_goal"),null,null);
-        for(String id:ids){MobileHistory.Total t=MobileHistory.total(groups.get(id),zone);infoCard(id.isEmpty()?"Sem objetivo":historyGoalLabel(all,id),t.count+" pomodoros · "+duration(t.minutes),resourceId("drawable","ff_goal"),null,null);}
-        section(tr("Metas atuais"));boolean found=false;for(MobileData.Entity e:records){if(!MobileData.GOAL.equals(e.type)||MobilePlanning.archived(e))continue;MobileHistory.GoalProgress p=MobileHistory.progress(e,all,today,zone);if(p==null)continue;found=true;LinearLayout c=card();c.addView(text(e.field("name"),16,palette.text,true));spacer(c,5);c.addView(text(p.count+" / "+p.target+" pomodoros · "+duration(p.minutes),14,palette.accent,true));spacer(c,8);progressBar(c,p.count,p.target);spacer(c,6);c.addView(text(fullDate(p.from)+" – "+fullDate(p.until.minusDays(1))+(p.partial?" · desde a revisão da meta":"")+(p.count>=p.target?" · Meta atingida":""),12,palette.muted,false));addCard(c);}if(!found)infoCard(tr("Nenhuma meta ativa"),"Crie objetivos no planejamento para acompanhar seu progresso.",resourceId("drawable","ff_goal"),null,null);
-    }
-    private void historySession(MobileData.Entity e,ZoneId zone){String name=e.field("taskName").isEmpty()?e.field("goalName"):e.field("taskName");DateTimeFormatter fmt=DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm",PT);String end=Instant.parse(e.field("end")).atZone(zone).format(fmt);infoCard(name.isEmpty()?"Sessão de foco":name,e.field("minutes")+" min · "+end+(e.field("goalName").isEmpty()?"":"\nObjetivo: "+e.field("goalName")),resourceId("drawable","ff_focus"),"Detalhes",()->new AlertDialog.Builder(this).setTitle(tr("Sessão de foco")).setMessage("Tarefa: "+(e.field("taskName").isEmpty()?"Sem tarefa":e.field("taskName"))+"\nObjetivo: "+(e.field("goalName").isEmpty()?"Sem objetivo":e.field("goalName"))+"\nTempo de foco: "+e.field("minutes")+" min\nInício: "+Instant.parse(e.field("start")).atZone(zone).format(fmt)+"\nConclusão: "+end).setPositiveButton(tr("Fechar"),null).show());}
     private boolean pixelMotion(){return prefs.getBoolean("pixel_motion",true);}
     private boolean pixelPet(){return prefs.getBoolean("pixel_pet",false);}
     private boolean pixelEffects(){return prefs.getBoolean("pixel_effects",true)&&element!=MobilePalette.Element.CLASSIC;}
@@ -486,9 +2105,147 @@ public final class MainActivity extends Activity {
     }
     private void askTimerPermission(){if(Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED&&!prefs.getBoolean("timer_permission_asked",false)){prefs.edit().putBoolean("timer_permission_asked",true).apply();requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},410);}}
     private void updateOutsideTimer(){if(localMaintenance||!syncVisible||!storageOk)return;if(activeFocus!=null){FocusForeground.ensure(this);askTimerPermission();}else if(FocusForeground.started)stopService(new android.content.Intent(this,FocusForeground.class));}
-    private void outsideTimerSettings(){infoCard(tr("Temporizador fora do app"),"Abra a notificação para ver o relógio grande. Ative a janela flutuante para acompanhar a contagem sobre outros aplicativos; arraste para mover ou toque para abrir o FocusFlow.",resourceId("drawable","ff_focus"),"Configurar temporizador flutuante",()->{prefs.edit().putBoolean("timer_overlay",true).apply();if(!android.provider.Settings.canDrawOverlays(this))startActivity(new android.content.Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,android.net.Uri.parse("package:"+getPackageName())));else Toast.makeText(this,"Temporizador flutuante habilitado.",Toast.LENGTH_SHORT).show();});LinearLayout c=card();c.addView(action(tr("Permitir notificações do temporizador"),false,()->{if(Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},410);else startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName()));}));spacer(c,8);c.addView(action(tr("Desativar janela flutuante"),false,()->{prefs.edit().putBoolean("timer_overlay",false).apply();Toast.makeText(this,"Janela flutuante desativada.",Toast.LENGTH_SHORT).show();}));addCard(c);}
-    private void settings(){heading(tr("Configurações"),tr("Personalize seu FocusFlow."));LinearLayout language=card();language.addView(text(tr("Idioma"),18,palette.text,true));spacer(language,8);LinearLayout langs=new LinearLayout(this);boolean english="en".equals(prefs.getString("ui.language","pt"));choice(langs,"Português (Brasil)",!english,()->{prefs.edit().putString("ui.language","pt").apply();render();});choice(langs,"English (US)",english,()->{prefs.edit().putString("ui.language","en").apply();render();});language.addView(langs);addCard(language);LinearLayout appearance=card();appearance.addView(text(tr("Aparência"),18,palette.text,true));spacer(appearance,5);appearance.addView(text(tr("Modo de exibição"),13,palette.muted,false));spacer(appearance,10);LinearLayout modes=new LinearLayout(this);choice(modes,tr("Escuro"),!light,()->changeAppearance(element,false));choice(modes,tr("Claro"),light,()->changeAppearance(element,true));appearance.addView(modes);spacer(appearance,16);appearance.addView(text(tr("Temas elementais"),15,palette.text,true));spacer(appearance,10);MobilePalette.Element[] es=MobilePalette.Element.values();for(int i=0;i<es.length;i+=2){LinearLayout r=new LinearLayout(this);for(int j=i;j<i+2;j++){final MobilePalette.Element e=es[j];choice(r,e.title,element==e,()->changeAppearance(e,light));}appearance.addView(r);if(i==0)spacer(appearance,8);}spacer(appearance,10);appearance.addView(text(tr("As cores e os desenhos acompanham o tema selecionado."),12,palette.muted,false));addCard(appearance);pixelSettings();outsideTimerSettings();backupSettings();resetSettings();infoCard(tr("Dispositivos e sincronização"),tr("Opcional: conecte um computador pela rede local."),resourceId("drawable","ff_phone"),"Abrir central",()->go(MobilePage.SYNC));infoCard(updateText("Atualizações","Updates"),updateText("Versão instalada: ","Installed version: ")+GitHubUpdates.version(this)+"\n"+(ApkUpdates.isDev(this)?updateText("Ambiente DEV: atualizações pelo BAT.","DEV environment: updates via BAT."):updateText("Releases oficiais do GitHub. Verificação automática a cada 30 minutos.","Official GitHub releases. Automatic checks every 30 minutes.")),resourceId("drawable","ff_focus"),updateText("Verificar atualizações","Check for updates"),()->checkPublicRelease(true));infoCard(tr("Sobre"),"FocusFlow Mobile • "+GitHubUpdates.version(this)+(ApkUpdates.isDev(this)?" DEV • Build 044":"")+"\n"+updateText("Sincronização local por arquivo e eventos.","Local sync using files and events.")+"\n"+(ApkUpdates.isDev(this)?updateText("Canal de desenvolvimento","Development channel"):updateText("Canal oficial • GitHub Releases","Official channel • GitHub Releases")),resourceId("drawable","ff_focus"),null,null);}
-    private static final int QR_REQUEST=606, LAN_REQUEST=607;
+    private void timerPreference(LinearLayout parent,String label,String key,boolean fallback){
+        android.widget.Switch sw=new android.widget.Switch(this);sw.setText(label);sw.setTextColor(palette.text);sw.setMinimumHeight(dp(48));sw.setChecked(prefs.getBoolean(key,fallback));sw.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean(key,on).apply());parent.addView(sw);
+    }
+    private void notificationSettings(){
+        LinearLayout alerts=card();alerts.addView(text(updateText("Notificações de foco","Focus notifications"),18,palette.text,true));spacer(alerts,6);
+        android.app.NotificationManager nm=getSystemService(android.app.NotificationManager.class);
+        alerts.addView(text(nm.areNotificationsEnabled()?updateText("Notificações permitidas no Android.","Notifications allowed in Android."):updateText("Notificações bloqueadas no Android.","Notifications blocked in Android."),13,palette.muted,false));
+        timerPreference(alerts,updateText("Avisar ao concluir o foco","Notify when focus completes"),"timer.alert.focus",true);
+        timerPreference(alerts,updateText("Avisar ao concluir o descanso","Notify when break completes"),"timer.alert.rest",true);
+        timerPreference(alerts,updateText("Som de conclusão","Completion sound"),"timer.alert.sound",true);
+        alerts.addView(action(updateText("Permissões e canais do Android","Android permissions and channels"),false,()->{
+            MobileTimerAlerts.channels(this);
+            if(Build.VERSION.SDK_INT>=33&&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED&&!prefs.getBoolean("timer.permission.manual",false)){prefs.edit().putBoolean("timer.permission.manual",true).apply();requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},410);}
+            else startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName()));
+        }));spacer(alerts,6);alerts.addView(text(updateText("O volume e o modo Não perturbe seguem as configurações do Android.","Volume and Do Not Disturb follow Android settings."),12,palette.muted,false));addCard(alerts);
+    }
+    private void settingsMenu(boolean clearSearch){
+        settingsSection=null;if(clearSearch)settingsQuery="";
+        if(page==MobilePage.SETTINGS){render();scroll.scrollTo(0,0);}else go(MobilePage.SETTINGS);
+    }
+    private void openSettingsSection(MobileSettingsIndex.Section section){
+        View focused=getCurrentFocus();
+        if(focused!=null){android.view.inputmethod.InputMethodManager im=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);if(im!=null)im.hideSoftInputFromWindow(focused.getWindowToken(),0);focused.clearFocus();}
+        settingsSection=section;if(page==MobilePage.SETTINGS){render();scroll.scrollTo(0,0);}else go(MobilePage.SETTINGS);
+    }
+    private void settings(){
+        if(settingsSection==null){
+            LinearLayout searchCard=card();searchCard.setPadding(dp(12),dp(8),dp(12),dp(8));
+            LinearLayout searchRow=new LinearLayout(this);searchRow.setGravity(Gravity.CENTER_VERTICAL);
+            EditText search=new EditText(this);search.setSingleLine(true);search.setInputType(InputType.TYPE_CLASS_TEXT);search.setTextSize(15);search.setTextColor(palette.text);search.setHintTextColor(palette.muted);search.setBackgroundColor(Color.TRANSPARENT);
+            search.setHint(updateText("Buscar nas configurações…","Search settings…"));search.setText(settingsQuery);search.setFilters(new InputFilter[]{new InputFilter.LengthFilter(120)});search.setContentDescription(updateText("Buscar nas configurações","Search settings"));search.setMinimumHeight(dp(48));search.setPadding(dp(4),dp(4),dp(4),dp(4));
+            searchRow.addView(icon(android.R.drawable.ic_menu_search,22,palette.muted));searchRow.addView(search,new LinearLayout.LayoutParams(0,-2,1));
+            TextView clear=action("×",false,()->search.setText(""));clear.setContentDescription(updateText("Limpar busca","Clear search"));searchRow.addView(clear,new LinearLayout.LayoutParams(dp(48),dp(48)));searchCard.addView(searchRow);addCard(searchCard);
+            LinearLayout results=column();content.addView(results,new LinearLayout.LayoutParams(-1,-2));
+            Runnable show=()->{clear.setVisibility(settingsQuery.isEmpty()?View.INVISIBLE:View.VISIBLE);settingsResults(results);};
+            search.addTextChangedListener(new android.text.TextWatcher(){
+                public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+                public void onTextChanged(CharSequence s,int start,int before,int count){settingsQuery=s.toString();show.run();}
+                public void afterTextChanged(android.text.Editable s){}
+            });show.run();
+            return;
+        }
+        content.addView(action(updateText("‹ Todas as configurações","‹ All settings"),false,()->settingsMenu(false)));spacer(content,12);
+        switch(settingsSection){
+            case GENERAL:settingsGeneral();break;
+            case APPEARANCE:settingsAppearance();break;
+            case FOCUS:settingsFocus();break;
+            case NOTIFICATIONS:notificationSettings();break;
+            case SYNC:settingsSync();break;
+            case DATA:settingsData();break;
+            case ABOUT:settingsAbout();break;
+        }
+    }
+    private String settingsStatus(MobileSettingsIndex.Section section){
+        switch(section){
+            case GENERAL:return isEnglishUi()?"English (US)":"Português (Brasil)";
+            case APPEARANCE:return themeName(element)+" · "+updateText(light?"Claro":"Escuro",light?"Light":"Dark");
+            case FOCUS:return duration(false)+" / "+duration(true)+" min";
+            case NOTIFICATIONS:return getSystemService(android.app.NotificationManager.class).areNotificationsEnabled()?updateText("Permitidas","Allowed"):updateText("Bloqueadas","Blocked");
+            case SYNC:return prefs.getBoolean("auto_sync",false)?updateText("Automática","Automatic"):updateText("Modo local / pausada","Local / paused");
+            case ABOUT:return "v"+GitHubUpdates.version(this);
+            default:return "";
+        }
+    }
+    private void settingsResults(LinearLayout results){
+        results.removeAllViews();List<MobileSettingsIndex.Section> matches=MobileSettingsIndex.search(settingsQuery);
+        if(matches.isEmpty()){
+            LinearLayout empty=card();empty.addView(text(updateText("Nenhum resultado","No results"),17,palette.text,true));spacer(empty,6);empty.addView(text(updateText("Tente outro termo, como tema, backup ou som.","Try another term, such as theme, backup or sound."),14,palette.muted,false));results.addView(empty);return;
+        }
+        for(MobileSettingsIndex.Section section:matches){
+            LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(12),dp(12),dp(12),dp(12));row.setMinimumHeight(dp(80));row.setBackground(ripple(palette.panel,14,palette.border));row.setFocusable(true);
+            LinearLayout mark=column();mark.setGravity(Gravity.CENTER);mark.setBackground(shape(palette.selected,12,0));mark.addView(icon(resourceId("drawable",section.icon),23,palette.accent));
+            row.addView(mark,new LinearLayout.LayoutParams(dp(44),dp(44)));
+            LinearLayout words=column();words.setPadding(dp(12),0,dp(5),0);words.addView(text(section.title(isEnglishUi()),16,palette.text,true));words.addView(text(section.detail(isEnglishUi()),12,palette.muted,false));
+            String status=settingsStatus(section);if(!status.isEmpty()){spacer(words,3);words.addView(text(status,12,palette.accent,true));}
+            row.addView(words,new LinearLayout.LayoutParams(0,-2,1));TextView arrow=text("›",25,palette.muted,false);row.addView(arrow);row.setContentDescription(section.title(isEnglishUi())+", "+section.detail(isEnglishUi())+(status.isEmpty()?"":", "+status));
+            row.setOnClickListener(v->openSettingsSection(section));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.bottomMargin=dp(8);results.addView(row,lp);
+        }
+    }
+    private void settingsGeneral(){
+        LinearLayout language=card();language.addView(text(updateText("Idioma","Language"),18,palette.text,true));spacer(language,8);LinearLayout langs=new LinearLayout(this);boolean en=isEnglishUi();
+        choice(langs,"Português (Brasil)",!en,()->{prefs.edit().putString("ui.language","pt").apply();refreshKeepScroll();});
+        choice(langs,"English (US)",en,()->{prefs.edit().putString("ui.language","en").apply();refreshKeepScroll();});language.addView(langs);addCard(language);
+        LinearLayout cats=card();cats.addView(text(updateText("Categorias","Categories"),18,palette.text,true));spacer(cats,6);cats.addView(text(updateText("Gerencie nomes, cores e ícones das categorias de tarefas e objetivos.","Manage names, colors and icons for task and goal categories."),13,palette.muted,false));spacer(cats,10);
+        TextView manage=action(updateText("Gerenciar categorias","Manage categories"),false,this::manageCategories);manage.setEnabled(storageOk);manage.setAlpha(storageOk?1f:.45f);cats.addView(manage);addCard(cats);
+        if(!storageOk)storageError();
+    }
+    private String themeName(MobilePalette.Element theme){
+        switch(theme){case SNOW:return updateText("Neve","Snow");case FIRE:return updateText("Fogo","Fire");case COSMIC:return updateText("Cósmico","Cosmic");default:return updateText("Clássico","Classic");}
+    }
+    private void settingsAppearance(){
+        LinearLayout appearance=card();appearance.addView(text(updateText("Modo de exibição","Display mode"),18,palette.text,true));spacer(appearance,8);
+        LinearLayout modes=new LinearLayout(this);choice(modes,updateText("Escuro","Dark"),!light,()->changeAppearance(element,false));choice(modes,updateText("Claro","Light"),light,()->changeAppearance(element,true));appearance.addView(modes);spacer(appearance,16);
+        appearance.addView(text(updateText("Temas elementais","Elemental themes"),16,palette.text,true));spacer(appearance,8);
+        MobilePalette.Element[] es=MobilePalette.Element.values();
+        for(int i=0;i<es.length;i+=2){
+            LinearLayout row=new LinearLayout(this);
+            for(int j=i;j<Math.min(es.length,i+2);j++){
+                MobilePalette.Element e=es[j];MobilePalette sample=MobilePalette.of(e,light);boolean selected=element==e;
+                LinearLayout tile=column();tile.setPadding(dp(10),dp(10),dp(10),dp(10));tile.setBackground(ripple(sample.panel,12,selected?sample.accent:sample.border));tile.setFocusable(true);tile.setSelected(selected);
+                LinearLayout preview=new LinearLayout(this);preview.setGravity(Gravity.CENTER_VERTICAL);preview.setPadding(dp(6),dp(6),dp(6),dp(6));preview.setBackground(shape(sample.bg,8,sample.border));
+                View dot=new View(this);dot.setBackground(shape(sample.accent,12,0));preview.addView(dot,new LinearLayout.LayoutParams(dp(18),dp(18)));LinearLayout lines=column();lines.setPadding(dp(6),0,0,0);View line=new View(this);line.setBackground(shape(sample.text,4,0));lines.addView(line,new LinearLayout.LayoutParams(-1,dp(5)));spacer(lines,4);View line2=new View(this);line2.setBackground(shape(sample.muted,3,0));lines.addView(line2,new LinearLayout.LayoutParams(dp(30),dp(4)));preview.addView(lines,new LinearLayout.LayoutParams(0,-2,1));tile.addView(preview);spacer(tile,8);
+                tile.addView(text((selected?"✓  ":"")+themeName(e),14,sample.text,true));tile.setContentDescription(themeName(e)+(selected?updateText(", selecionado",", selected"):""));
+                tile.setOnClickListener(v->changeAppearance(e,light));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-1,1);if(j>i)lp.setMarginStart(dp(8));row.addView(tile,lp);
+            }appearance.addView(row);spacer(appearance,8);
+        }
+        addCard(appearance);pixelSettings();
+    }
+    private void settingsFocus(){
+        LinearLayout c=card();c.addView(text(updateText("Durações padrão","Default durations"),18,palette.text,true));spacer(c,8);
+        LinearLayout row=new LinearLayout(this);metric(row,updateText("Foco","Focus"),resourceId("drawable","ff_focus"),duration(false)+" min");metric(row,updateText("Descanso","Break"),resourceId("drawable","ff_calendar"),duration(true)+" min");c.addView(row);spacer(c,10);
+        boolean shared=storageOk&&pairState!=null&&pairState.paired&&prefs.getBoolean("auto_sync",false);
+        if(shared){c.addView(text(updateText("Os padrões são definidos no computador durante a sincronização. Você pode personalizar a próxima sessão na tela de foco.","Defaults are set by the computer while syncing. Customize the next interval on the Focus screen."),13,palette.muted,false));}
+        else{TextView edit=action(updateText("Ajustar durações","Edit durations"),false,this::durationDialog);edit.setEnabled(storageOk&&activeFocus==null);edit.setAlpha(edit.isEnabled()?1f:.45f);c.addView(edit);}
+        if(activeFocus!=null){spacer(c,6);c.addView(text(updateText("A sessão em andamento mantém a duração original.","The active session retains its original duration."),13,palette.muted,false));}addCard(c);
+    }
+    private void settingsSync(){
+        LinearLayout c=card();c.addView(text(updateText("Dispositivos e sincronização","Devices and sync"),18,palette.text,true));spacer(c,6);
+        boolean paired=pairState!=null&&pairState.paired&&!pairReadError,enabled=prefs.getBoolean("auto_sync",false);
+        c.addView(text(paired?updateText("Computador pareado","Computer paired"):updateText("Nenhum computador pareado","No computer paired"),16,palette.accent,true));spacer(c,5);
+        c.addView(text(enabled?updateText("Sincronização automática ativada.","Automatic sync enabled."):updateText("Sincronização automática desativada.","Automatic sync disabled."),13,palette.muted,false));spacer(c,10);
+        c.addView(action(updateText("Abrir central de sincronização","Open sync center"),true,()->go(MobilePage.SYNC)));addCard(c);
+    }
+    private void settingsData(){
+        if(!storageOk){storageError();return;}
+        backupSettings();spacer(content,6);section(updateText("Gerenciamento de dados","Data management"));resetSettings();
+    }
+    private void settingsAbout(){
+        boolean dev=ApkUpdates.isDev(this);
+        LinearLayout c=card();c.addView(text("FocusFlow Mobile",22,palette.text,true));spacer(c,4);c.addView(text(updateText("Versão instalada: ","Installed version: ")+GitHubUpdates.version(this)+(dev?" · DEV 075":""),14,palette.accent,true));spacer(c,6);
+        c.addView(text(dev?updateText("Canal de desenvolvimento · atualizações pelo BAT.","Development channel · updates via BAT."):updateText("Canal oficial · GitHub Releases.","Official channel · GitHub Releases."),13,palette.muted,false));spacer(c,10);
+        c.addView(action(updateText("Verificar atualizações","Check for updates"),true,()->checkPublicRelease(true)));spacer(c,6);
+        c.addView(text(dev?updateText("As atualizações de desenvolvimento não substituem uma release oficial.","Development updates do not replace an official release."):updateText("Verificação automática a cada 30 minutos enquanto o app está aberto.","Automatic checks every 30 minutes while the app is open."),12,palette.muted,false));addCard(c);
+        LinearLayout repo=card();repo.addView(text(updateText("Código aberto","Open source"),18,palette.text,true));spacer(repo,8);repo.addView(text("GitHub · "+GitHubUpdates.REPO,13,palette.muted,false));spacer(repo,8);
+        repo.addView(action(updateText("Repositório GitHub","GitHub repository"),false,()->settingsOpenUrl("https://github.com/"+GitHubUpdates.REPO)));spacer(repo,8);
+        repo.addView(action(updateText("Licença MIT","MIT license"),false,()->settingsOpenUrl("https://github.com/"+GitHubUpdates.REPO+"/blob/main/LICENSE")));addCard(repo);
+    }
+    private void settingsOpenUrl(String url){
+        try{startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(url)));}catch(android.content.ActivityNotFoundException e){Toast.makeText(this,updateText("Navegador indisponível.","Browser unavailable."),Toast.LENGTH_SHORT).show();}
+    }
+
     private static final String LAN_PERMISSION="android.permission.ACCESS_LOCAL_NETWORK";
     private void resetSettings(){
         if(!storageOk)return;
@@ -553,7 +2310,7 @@ public final class MainActivity extends Activity {
                 progress.dismiss();deviceId=identity;readPairing();clearConnectionStatus();
                 syncMessage=error==null?(erase?"Dados locais limpos":"Computador desconectado"):"Operação não concluída";
                 pairMessage="";
-                if(erase&&error==null){showConflicts=false;conflictOffset=0;taskStatus=0;taskQuery="";taskCategory="";taskPriority="";selectedDate=null;historyGoal=null;historyQuery="";historyPage=0;}
+                if(erase&&error==null){showConflicts=false;conflictOffset=0;goalQuery="";goalCategory="";goalDetailId=null;taskStatus=1;taskListLimit=60;taskQuery="";taskCategory="";taskPriority="";selectedDate=null;clearHistoryFilters();setPreparedLink("","");focusOverride=0;restOverride=0;}
                 refreshKeepScroll();
                 if(error==null)Toast.makeText(this,erase?"Dados locais limpos. Celular desconectado.":"Computador desconectado. Dados locais preservados.",Toast.LENGTH_LONG).show();
                 else new AlertDialog.Builder(this).setTitle(erase?"Não foi possível limpar":"Não foi possível desconectar").setMessage("A sincronização foi pausada. Confira seus dados e tente novamente.\n"+error.getClass().getSimpleName()).setPositiveButton("OK",null).show();
@@ -610,11 +2367,10 @@ public final class MainActivity extends Activity {
     }
     private String syncMessage="Aguardando sincronização";
     private long syncDelay=100;
-    private String dataStatus(){if(localMaintenance)return "Desconectando";if(storageOk&&pairState!=null&&pairState.paired&&!pairReadError&&database.needsPairChoice(pairState.desktop.toString()))return "Escolha como sincronizar";if(!prefs.getBoolean("auto_sync",false))return pairState!=null&&pairState.paired&&!pairReadError?"Pausado":"Modo local";if(storageOk&&database.pendingReset()!=null)return "Atualização pendente";return pairState!=null&&pairState.paired&&!pairReadError?(dataExchangeHealthy&&android.os.SystemClock.elapsedRealtime()-lastDataExchange<10000?(verifiedData==1&&storageOk&&!database.hasPendingWrites(deviceId)?"Sincronizado":verifiedData==2?"Dados divergentes":"Atualizando"):"Pareado"):"Local";}
     private long lastDataExchange=0;
     private boolean dataExchangeHealthy=false;
     private int verifiedData=0;
-    private final Runnable syncTick=new Runnable(){public void run(){if(!syncVisible||isDestroyed())return;if(snapshotDialog!=null&&!SNAPSHOT_BUSY.get()){closeSnapshotProgress();refreshKeepScroll();}if(prefs.getBoolean("auto_sync",false)&&nearbyResponder==null&&lanAllowed())startNearby();if(prefs.getBoolean("auto_sync",false)&&storageOk&&pairState!=null&&pairState.paired&&!pairReadError&&lanAllowed())startSync();timerHandler.postDelayed(this,syncDelay);}};
+    private final Runnable syncTick=new Runnable(){public void run(){if(!syncVisible||isDestroyed())return;if(snapshotDialog!=null&&!SNAPSHOT_BUSY.get()){closeSnapshotProgress();refreshKeepScroll();}if(prefs.getBoolean("auto_sync",false)&&nearbyResponder==null&&lanAllowed())startNearby();if(prefs.getBoolean("auto_sync",false)&&storageOk&&pairState!=null&&pairState.paired&&!pairReadError&&lanAllowed())startSync();timerHandler.removeCallbacks(this);timerHandler.postDelayed(this,categoryBusy?500:syncDelay);}};
     private boolean lanAllowed(){return Build.VERSION.SDK_INT<37||getApplicationInfo().targetSdkVersion<37||checkSelfPermission(LAN_PERMISSION)==android.content.pm.PackageManager.PERMISSION_GRANTED;}
     private void kickSync(){verifiedData=0;if(syncVisible&&prefs.getBoolean("auto_sync",false)&&lanAllowed()){timerHandler.removeCallbacks(syncTick);timerHandler.post(syncTick);}}
     private android.app.ProgressDialog snapshotDialog;
@@ -726,6 +2482,7 @@ public final class MainActivity extends Activity {
             runOnUiThread(()->{if(isDestroyed()||isFinishing()||epoch!=connectionEpoch||localMaintenance||!owner.toString().equals(deviceId))return;closeSnapshotProgress();syncMessage=done==null?error:"Cópia completa incorporada: "+done.applied+" registros";syncProblem=done==null;verifiedData=0;dataExchangeHealthy=done!=null;if(done!=null){lastDataExchange=android.os.SystemClock.elapsedRealtime();prefs.edit().putBoolean("next_rest",false).putBoolean("auto_sync",true).apply();}else if(mode!=MobileMerge.NORMAL){prefs.edit().putBoolean("auto_sync",false).apply();Toast.makeText(this,error,Toast.LENGTH_LONG).show();}refreshKeepScroll();if(done==null){snapshotAttempted=false;syncDelay=5000;nextReplacementAttempt=android.os.SystemClock.elapsedRealtime()+15000;refreshKeepScroll();}else kickSync();});});
     }
     private void startSync(){
+        if(categoryBusy)return;
         if(localMaintenance||dataChoiceOpen)return;
         if(syncVisible&&storageOk&&pairState!=null&&pairState.paired&&prefs.getBoolean("auto_sync",false)&&!PAIR_BUSY.get()&&database.needsPairChoice(pairState.desktop.toString())){
             if(android.os.SystemClock.elapsedRealtime()>=nextReplacementAttempt)showDataChoice(true);return;
@@ -742,9 +2499,8 @@ public final class MainActivity extends Activity {
         if(!snapshotAttempted&&syncVisible&&storageOk&&pairState!=null&&pairState.paired&&prefs.getBoolean("auto_sync",false)&&database.initialSnapshot()&&!PAIR_BUSY.get()){if(android.os.SystemClock.elapsedRealtime()>=nextReplacementAttempt)startSnapshot();return;}
         if(!syncVisible||!storageOk||!prefs.getBoolean("auto_sync",false)||pairState==null||!pairState.paired||pairReadError||!PAIR_BUSY.compareAndSet(false,true))return;
         final android.content.Context app=getApplicationContext();final UUID owner=UUID.fromString(deviceId);final long epoch=connectionEpoch;syncMessage="Sincronizando…";
-        if(dataStatusLabel!=null)dataStatusLabel.setText(dataStatus());
         PAIR_WORK.execute(()->{MobileSyncJob.Result result=null;String message;try{result=MobileSyncJob.run(app,owner);message="Troca de dados: "+java.time.LocalTime.now().withNano(0)+" · Enviados: "+result.sent+" · Recebidos: "+result.received+" · Aplicados: "+result.applied+(result.drained?" · Leitura completa":" · Mais páginas pendentes")+(result.issue.isEmpty()?"":" · "+result.issue)+(result.verification==1?" · Registros e versões conferidos":result.verification==2?" · Dados divergentes: revise conflitos ou baixe uma cópia do PC":" · Verificação pendente");}catch(Exception e){message="Sincronização pendente: "+MobileSyncJob.describe(e)+". Nenhum cursor será avançado sem confirmação.";}
-            final MobileSyncJob.Result finished=result;final String status=message;PAIR_BUSY.set(false);runOnUiThread(()->{if(isDestroyed()||isFinishing()||epoch!=connectionEpoch||localMaintenance||!prefs.getBoolean("auto_sync",false)||!owner.toString().equals(deviceId))return;syncMessage=status;if(syncStatusText!=null&&page==MobilePage.SYNC)syncStatusText.setText(status);syncProblem=finished==null||!finished.issue.isEmpty();verifiedData=finished==null?0:finished.verification;dataExchangeHealthy=finished!=null&&finished.issue.isEmpty()&&finished.drained;if(dataExchangeHealthy)lastDataExchange=android.os.SystemClock.elapsedRealtime();if(page==MobilePage.SYNC&&pairStatusText!=null)pairStatusText.setText(connectionStatus());syncDelay=finished==null?Math.min(30000,Math.max(1000,syncDelay*2)):(!finished.issue.isEmpty()?1500:100);if(syncVisible){if(finished!=null&&(finished.applied>0||finished.received>0)||page==MobilePage.SYNC&&finished!=null&&finished.sent>0)refreshKeepScroll();else if(dataStatusLabel!=null)dataStatusLabel.setText(dataStatus());timerHandler.removeCallbacks(syncTick);timerHandler.postDelayed(syncTick,syncDelay);}});});
+            final MobileSyncJob.Result finished=result;final String status=message;PAIR_BUSY.set(false);runOnUiThread(()->{if(isDestroyed()||isFinishing()||epoch!=connectionEpoch||localMaintenance||!prefs.getBoolean("auto_sync",false)||!owner.toString().equals(deviceId))return;syncMessage=status;if(syncStatusText!=null&&page==MobilePage.SYNC)syncStatusText.setText(status);syncProblem=finished==null||!finished.issue.isEmpty();verifiedData=finished==null?0:finished.verification;dataExchangeHealthy=finished!=null&&finished.issue.isEmpty()&&finished.drained;if(dataExchangeHealthy)lastDataExchange=android.os.SystemClock.elapsedRealtime();if(page==MobilePage.SYNC&&android.os.SystemClock.elapsedRealtime()-lastOverviewRefresh>=1000)updateSyncOverview();syncDelay=MobileSyncRetry.next(syncDelay,finished!=null&&finished.issue.isEmpty(),100);if(syncVisible){if(finished!=null&&(finished.applied>0||finished.received>0)||page==MobilePage.SYNC&&finished!=null&&finished.sent>0)refreshKeepScroll();timerHandler.removeCallbacks(syncTick);timerHandler.postDelayed(syncTick,syncDelay);}});});
     }
     private static final java.util.concurrent.ExecutorService PAIR_WORK=java.util.concurrent.Executors.newSingleThreadExecutor();
     static final java.util.concurrent.atomic.AtomicBoolean PAIR_BUSY=new java.util.concurrent.atomic.AtomicBoolean();
@@ -758,29 +2514,54 @@ public final class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){super.onRequestPermissionsResult(request,permissions,results);if(request==LAN_REQUEST){Runnable work=afterLanPermission;afterLanPermission=null;if(results.length>0&&results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED&&work!=null)work.run();else {Toast.makeText(this,"Permita o acesso à rede local para conectar ao PC.",Toast.LENGTH_LONG).show();if(root!=null&&page==MobilePage.SYNC)refreshKeepScroll();}}}
     private void scanPairing(){if(!storageOk||PAIR_BUSY.get())return;android.content.Intent scan=new android.content.Intent("com.google.zxing.client.android.SCAN");scan.setClassName(getPackageName(),"com.journeyapps.barcodescanner.CaptureActivity");scan.putExtra("SCAN_FORMATS","QR_CODE");scan.putExtra("SCAN_MODE","QR_CODE_MODE");scan.putExtra("PROMPT_MESSAGE","Aponte para o QR Code do FocusFlow Desktop");scan.putExtra("BEEP_ENABLED",false);try{startActivityForResult(scan,QR_REQUEST);}catch(android.content.ActivityNotFoundException e){new AlertDialog.Builder(this).setTitle("Leitor QR não instalado").setMessage("Execute o BAT Corrigir-ZXing-Mobile.bat do Update 009, sincronize o Gradle e recompile. Também é possível inserir o código manualmente.").setPositiveButton(tr("Inserir código"),(d,w)->manualPairing()).setNegativeButton(tr("Fechar"),null).show();}}
     private static final int DUMP_REQUEST=2701, RESTORE_DUMP_REQUEST=2801;
-    private void backupSettings(){LinearLayout c=card();c.addView(text(tr("Backup local"),18,palette.text,true));spacer(c,5);c.addView(text(tr("Salve ou restaure seus dados sem precisar do computador."),13,palette.muted,false));spacer(c,12);c.addView(action(tr("Gerar Dump"),true,this::requestDump));spacer(c,8);c.addView(action(tr("Restaurar Dump"),false,this::requestRestoreDump));addCard(c);}
+    private void backupSettings(){LinearLayout c=card();c.addView(text(tr("Backup local"),18,palette.text,true));spacer(c,5);c.addView(text(tr("Salve ou restaure seus dados sem precisar do computador."),13,palette.muted,false));spacer(c,6);c.addView(text(updateText("O ZIP não é criptografado. Guarde-o em local privado. A restauração exige confirmação após a validação.","The ZIP is not encrypted. Keep it private. Restore requires confirmation after validation."),12,palette.muted,false));spacer(c,12);c.addView(action(tr("Gerar Dump"),true,this::requestDump));spacer(c,8);c.addView(action(tr("Restaurar Dump"),false,this::requestRestoreDump));addCard(c);}
     private void requestRestoreDump(){
         if(!storageOk||localMaintenance||SNAPSHOT_BUSY.get())return;
         android.content.Intent i=new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);i.addCategory(android.content.Intent.CATEGORY_OPENABLE);i.setType("application/zip");
         try{startActivityForResult(i,RESTORE_DUMP_REQUEST);}catch(android.content.ActivityNotFoundException e){Toast.makeText(this,"Gerenciador de arquivos indisponível.",Toast.LENGTH_LONG).show();}
     }
+    private boolean dumpPreviewBusy;
     private void confirmRestoreDump(android.net.Uri uri){
-        new AlertDialog.Builder(this).setTitle(tr("Restaurar Dump?")).setMessage("Isso substituirá tarefas, objetivos e histórico deste celular. A sincronização com o PC será desconectada. Um foco em andamento não será retomado. Gere um Dump dos dados atuais antes, se desejar preservá-los. O arquivo será validado antes de apagar qualquer registro.").setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Restaurar"),(d,w)->beginRestoreDump(uri)).show();
+        if(dumpPreviewBusy||localMaintenance||SNAPSHOT_BUSY.get()||!storageOk)return;
+        dumpPreviewBusy=true;
+        final String owner=deviceId;
+        final android.content.Context app=getApplicationContext();
+        final android.app.ProgressDialog preview=new android.app.ProgressDialog(this);
+        preview.setMessage(updateText("Validando o backup…","Validating backup…"));preview.setCancelable(false);preview.show();
+        new Thread(()->{
+            List<MobileData.Entity> rows=null;String issue=null;
+            try{rows=MobileDump.read(app,uri);}catch(Exception ex){issue=ex.getMessage()==null?ex.getClass().getSimpleName():ex.getMessage();}
+            final List<MobileData.Entity> checked=rows;final String error=issue;
+            runOnUiThread(()->{
+                dumpPreviewBusy=false;if(isFinishing()||isDestroyed())return;preview.dismiss();
+                if(error!=null||checked==null){
+                    new AlertDialog.Builder(this).setTitle(updateText("Backup inválido","Invalid backup"))
+                        .setMessage(updateText("O backup não foi restaurado. Os registros e a configuração de sincronização não foram alterados.","Backup was not restored. Records and sync settings were not changed.")+"\n"+(error==null?"":error)).setPositiveButton("OK",null).show();return;
+                }
+                if(localMaintenance||SNAPSHOT_BUSY.get()||!owner.equals(deviceId)||!storageOk){Toast.makeText(this,updateText("Os dados mudaram. Selecione o backup novamente.","Data changed. Select the backup again."),Toast.LENGTH_LONG).show();return;}
+                long tasks=0,goals=0,sessions=0;boolean focus=false;
+                for(var e:checked){if(MobileData.TASK.equals(e.type))tasks++;else if(MobileData.GOAL.equals(e.type))goals++;else if(MobileData.SESSION.equals(e.type))sessions++;else if(MobileFocus.TYPE.equals(e.type))focus=true;}
+                String counts=updateText("Tarefas: ","Tasks: ")+tasks+"\n"+updateText("Objetivos: ","Goals: ")+goals+"\n"+updateText("Sessões concluídas: ","Completed sessions: ")+sessions;
+                if(focus)counts+="\n"+updateText("Foco em andamento no arquivo (não será retomado).","Active focus in file (will not be resumed).");
+                String warning=updateText("Isso substituirá os registros atuais deste celular e desconectará a sincronização. Um foco ativo será interrompido. Gere um backup dos dados atuais antes, se precisar preservá-los. O computador não será alterado.","This replaces current records on this phone and disconnects sync. Any active focus will be interrupted. Export a backup of current data first if you need to keep it. The computer will not be changed.");
+                new AlertDialog.Builder(this).setTitle(updateText("Backup validado","Backup validated")).setMessage(counts+"\n\n"+warning)
+                    .setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Restaurar"),(d,w)->{if(owner.equals(deviceId))beginRestoreDump(checked);else Toast.makeText(this,updateText("Selecione o backup novamente.","Select the backup again."),Toast.LENGTH_SHORT).show();}).show();
+            });
+        },"FocusFlow-dump-preview").start();
     }
-    private void beginRestoreDump(android.net.Uri uri){
+    private void beginRestoreDump(List<MobileData.Entity> rows){
         if(localMaintenance||SNAPSHOT_BUSY.get()||!storageOk)return;
         localMaintenance=true;connectionEpoch++;prefs.edit().putBoolean("auto_sync",false).apply();clearConnectionStatus();stopNearby();MobileSyncJob.disconnect();
         stopService(new android.content.Intent(this,FocusForeground.class));
-        android.app.ProgressDialog progress=new android.app.ProgressDialog(this);progress.setTitle("Restaurando Dump");progress.setMessage("Validando e incorporando os dados…");progress.setCancelable(false);progress.show();
-        waitRestoreDump(uri,progress,android.os.SystemClock.elapsedRealtime()+30000);
+        android.app.ProgressDialog progress=new android.app.ProgressDialog(this);progress.setTitle("Restaurando Dump");progress.setMessage("Incorporando o backup validado…");progress.setCancelable(false);progress.show();
+        waitRestoreDump(rows,progress,android.os.SystemClock.elapsedRealtime()+30000);
     }
-    private void waitRestoreDump(android.net.Uri uri,android.app.ProgressDialog progress,long deadline){
+    private void waitRestoreDump(List<MobileData.Entity> rows,android.app.ProgressDialog progress,long deadline){
         if(isFinishing()||isDestroyed()){localMaintenance=false;progress.dismiss();return;}
-        if(!PAIR_BUSY.compareAndSet(false,true)){if(android.os.SystemClock.elapsedRealtime()<deadline){timerHandler.postDelayed(()->waitRestoreDump(uri,progress,deadline),150);return;}localMaintenance=false;progress.dismiss();Toast.makeText(this,"Sincronização pausada. Tente restaurar novamente.",Toast.LENGTH_LONG).show();return;}
+        if(!PAIR_BUSY.compareAndSet(false,true)){if(android.os.SystemClock.elapsedRealtime()<deadline){timerHandler.postDelayed(()->waitRestoreDump(rows,progress,deadline),150);return;}localMaintenance=false;progress.dismiss();Toast.makeText(this,"Sincronização pausada. Tente restaurar novamente.",Toast.LENGTH_LONG).show();return;}
         final android.content.Context app=getApplicationContext();final String owner=deviceId;
         PAIR_WORK.execute(()->{String next=owner;String issue=null;int restored=0;boolean disconnected=true;
             try{
-                List<MobileData.Entity> rows;try(java.io.InputStream in=app.getContentResolver().openInputStream(uri)){if(in==null)throw new java.io.IOException("Arquivo indisponível");rows=MobileDump.read(in);}
                 restored=MobileDump.restorable(rows).size();try(MobileDatabase db=new MobileDatabase(app)){next=db.restoreDump(owner,rows);}
                 app.getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString("device_id",next).putBoolean("next_rest",false).putBoolean("auto_sync",false).apply();
                 try{PairingVault.clear(app);MobileTime.clear(app);}catch(Exception ex){disconnected=false;}
@@ -794,7 +2575,7 @@ public final class MainActivity extends Activity {
     private void writeDump(android.net.Uri destination,String name){
         if(localMaintenance||SNAPSHOT_BUSY.get()){Toast.makeText(this,"Aguarde a atualização completa.",Toast.LENGTH_SHORT).show();return;}
         android.app.ProgressDialog progress=new android.app.ProgressDialog(this);progress.setMessage("Gerando Dump…");progress.setCancelable(false);progress.show();
-        final android.content.Context app=getApplicationContext();PAIR_WORK.execute(()->{String error=null;try(MobileDatabase db=new MobileDatabase(app)){MobileDump.save(app,destination,name,db.dumpRecords());}catch(Exception ex){error=ex.getMessage()==null?ex.getClass().getSimpleName():ex.getMessage();}final String issue=error;runOnUiThread(()->{if(isFinishing()||isDestroyed())return;progress.dismiss();new AlertDialog.Builder(this).setTitle(issue==null?"Dump gerado!":"Falha ao gerar Dump").setMessage(issue==null?(destination==null?"Arquivo salvo em Downloads:\n"+name:"Arquivo salvo no local escolhido."):issue).setPositiveButton("OK",null).show();});});
+        final android.content.Context app=getApplicationContext();PAIR_WORK.execute(()->{String error=null;try(MobileDatabase db=new MobileDatabase(app)){MobileDump.save(app,destination,name,db.dumpRecords());}catch(Exception ex){error=ex.getMessage()==null?ex.getClass().getSimpleName():ex.getMessage();}final String issue=error;runOnUiThread(()->{if(isFinishing()||isDestroyed())return;progress.dismiss();new AlertDialog.Builder(this).setTitle(issue==null?updateText("Backup gerado e verificado!","Backup created and verified!"):updateText("Falha ao gerar Dump","Backup creation failed")).setMessage(issue==null?(destination==null?"Arquivo salvo em Downloads:\n"+name:"Arquivo salvo no local escolhido."):issue).setPositiveButton("OK",null).show();});});
     }
     @Override protected void onActivityResult(int request,int result,android.content.Intent data){super.onActivityResult(request,result,data);if(request==UPDATE_PERMISSION_REQUEST){if(pendingUpdate!=null&&getPackageManager().canRequestPackageInstalls())requestApkInstall();else clearPendingUpdate();return;}if(request==QR_REQUEST&&result==RESULT_OK&&data!=null)acceptQr(data.getStringExtra("SCAN_RESULT"));else if(request==DUMP_REQUEST&&result==RESULT_OK&&data!=null&&data.getData()!=null)writeDump(data.getData(),MobileDump.fileName());else if(request==RESTORE_DUMP_REQUEST&&result==RESULT_OK&&data!=null&&data.getData()!=null)confirmRestoreDump(data.getData());}
     private void manualPairing(){EditText input=new EditText(this);input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS|InputType.TYPE_TEXT_VARIATION_PASSWORD);input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(512)});input.setHint("focusflow://pair?…");AlertDialog d=new AlertDialog.Builder(this).setTitle(tr("Código de pareamento")).setMessage(tr("Cole o conteúdo do QR gerado no seu PC. Não compartilhe esse convite.")).setView(input).setNegativeButton(tr("Cancelar"),null).setPositiveButton(tr("Conectar"),(dialog,w)->{String code=input.getText().toString().trim();input.setText("");acceptQr(code);}).create();d.show();if(d.getWindow()!=null)d.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);}
@@ -840,14 +2621,43 @@ public final class MainActivity extends Activity {
             LinearLayout nav=new LinearLayout(this);if(conflictOffset>0)choice(nav,tr("‹ Anterior"),false,()->{conflictOffset=Math.max(0,conflictOffset-20);refreshKeepScroll();});if(rows.size()==20)choice(nav,tr("Próxima ›"),false,()->{conflictOffset+=20;refreshKeepScroll();});if(nav.getChildCount()>0)content.addView(nav);
         }catch(RuntimeException ex){infoCard(tr("Lista indisponível"),"Não foi possível carregar os conflitos. Tente novamente após sincronizar.",resourceId("drawable","ff_sync"),null,null);}
     }
-    private String connectionStatus(){
-        if(localMaintenance)return "Desconectando…";
-        if(pairReadError)return "Credencial indisponível";
-        if(pairState==null||!pairState.paired)return "Desconectado · nenhum computador vinculado";
-        if(storageOk&&database.needsPairChoice(pairState.desktop.toString()))return "Escolha como sincronizar";
-        if(!prefs.getBoolean("auto_sync",false))return "Sincronização pausada";
-        if(syncProblem)return "Aguardando conexão ou aplicação";
-        String status=dataStatus();return "Pareado".equals(status)?"Aguardando conexão":status;
+    private boolean pairedComputer(){return pairState!=null&&pairState.paired&&!pairReadError;}
+    private MobileSyncOverview.Link overviewLink(){
+        boolean recent=MobileSyncOverview.recent(dataExchangeHealthy,syncProblem,lastDataExchange,android.os.SystemClock.elapsedRealtime());
+        return MobileSyncOverview.link(storageOk,localMaintenance,pairReadError,pairedComputer(),PAIR_BUSY.get(),prefs.getBoolean("auto_sync",false),lanAllowed(),recent);
+    }
+    private void updateSyncOverview(){
+        if(page!=MobilePage.SYNC||pairStatusText==null||syncDataText==null||syncPendingText==null||syncLastText==null)return;
+        lastOverviewRefresh=android.os.SystemClock.elapsedRealtime();
+        MobileSyncOverview.Link link=overviewLink();
+        pairStatusText.setText(link.title(isEnglishUi()));
+        pairStatusText.setTextColor(link==MobileSyncOverview.Link.RECENT?palette.accent:palette.text);
+        boolean paired=pairedComputer(),choice=false,replacement=false,pending=false;long conflicts=0,outgoing=0,waiting=0,review=0;
+        boolean available=storageOk;
+        if(available)try{
+            choice=paired&&database.needsPairChoice(pairState.desktop.toString());
+            replacement=database.pendingReset()!=null;
+            pending=paired&&database.hasPendingWrites(deviceId);
+            conflicts=database.realConflictCount();
+            if(paired){long[] counts=database.syncCounts(deviceId);outgoing=counts[0];waiting=counts[1];review=counts[2];}
+        }catch(RuntimeException ex){available=false;}
+        MobileSyncOverview.Data data=MobileSyncOverview.data(available,SNAPSHOT_BUSY.get(),paired,choice,replacement,conflicts,pending,verifiedData,link==MobileSyncOverview.Link.RECENT,waiting,review);
+        syncDataText.setText(data.title(isEnglishUi()));
+        syncDataText.setTextColor(data==MobileSyncOverview.Data.VERIFIED?palette.accent:palette.text);
+        if(!available)syncPendingText.setText(updateText("Não foi possível consultar os registros locais.","Could not read local records."));
+        else if(!paired)syncPendingText.setText(updateText("O celular funciona sem computador.","The phone works without a computer."));
+        else syncPendingText.setText(updateText("Eventos a enviar: ","Events to upload: ")+outgoing+"\n"+updateText("Recebidos aguardando aplicação: ","Received awaiting application: ")+waiting+"\n"+updateText("Conflitos: ","Conflicts: ")+conflicts+(review>conflicts?"\n"+updateText("Outros eventos para análise: ","Other events to review: ")+(review-conflicts):""));
+        long age=android.os.SystemClock.elapsedRealtime()-lastDataExchange;
+        syncLastText.setText(lastDataExchange<=0||age<0?updateText("Nenhuma troca completa nesta sessão.","No complete exchange in this session."):updateText("Última troca completa: ","Last complete exchange: ")+(age<60000?updateText("há menos de 1 min","less than 1 min ago"):age/60000+updateText(" min atrás"," min ago")));
+    }
+    private void syncAction(LinearLayout panel,String title,boolean primary,boolean allowed,Runnable click){
+        spacer(panel,8);TextView button=action(title,primary,click);button.setEnabled(allowed);button.setAlpha(allowed?1f:.45f);panel.addView(button);
+    }
+    private void syncNow(){
+        if(!storageOk||localMaintenance||!pairedComputer()||SNAPSHOT_BUSY.get())return;
+        if(database.needsPairChoice(pairState.desktop.toString()))withLan(()->showDataChoice(true));
+        else if(prefs.getBoolean("auto_sync",false))withLan(()->{syncDelay=100;kickSync();updateSyncOverview();});
+        else setSyncEnabled(true);
     }
     private void setSyncEnabled(boolean enabled){
         if(localMaintenance)return;
@@ -856,28 +2666,95 @@ public final class MainActivity extends Activity {
         else{connectionEpoch++;prefs.edit().putBoolean("auto_sync",false).apply();MobileSyncJob.disconnect();stopNearby();clearConnectionStatus();refreshKeepScroll();}
     }
     private void sync(){
-        heading(tr("Sincronização"),"Mantenha seus dispositivos atualizados.");readPairing();boolean paired=pairState!=null&&pairState.paired&&!pairReadError,enabled=prefs.getBoolean("auto_sync",false);
-        LinearLayout pc=card();android.widget.Switch toggle=new android.widget.Switch(this);toggle.setText(tr("Sincronização automática"));toggle.setTextColor(palette.text);toggle.setChecked(enabled);toggle.setOnCheckedChangeListener((v,on)->{if(PAIR_BUSY.get()&&!paired){v.setOnCheckedChangeListener(null);v.setChecked(!on);refreshKeepScroll();Toast.makeText(this,"Aguarde a operação atual terminar.",Toast.LENGTH_SHORT).show();return;}setSyncEnabled(on);});pc.addView(toggle);
-        spacer(pc,12);if(paired){pc.addView(text(tr("Meu computador"),19,palette.text,true));pairStatusText=text(connectionStatus(),14,palette.accent,true);pc.addView(pairStatusText);spacer(pc,8);if(storageOk&&database.needsPairChoice(pairState.desktop.toString())){pc.addView(action(tr("Escolher como sincronizar"),true,()->withLan(()->showDataChoice(true))));spacer(pc,8);}pc.addView(action(tr("Gerenciar"),false,()->new AlertDialog.Builder(this).setTitle(tr("Meu computador")).setItems(new String[]{tr("Sincronizar agora"),tr("Baixar cópia completa do PC"),tr("Esquecer computador")},(dialog,which)->{if(which==0){if(database.needsPairChoice(pairState.desktop.toString()))withLan(()->showDataChoice(true));else if(prefs.getBoolean("auto_sync",false))withLan(this::kickSync);else setSyncEnabled(true);}else if(which==1)withLan(this::confirmSnapshot);else forgetPairing();}).show()));}
-        else{pairStatusText=text(connectionStatus(),14,palette.muted,false);pc.addView(pairStatusText);if(enabled&&!pairReadError&&storageOk){spacer(pc,8);pc.addView(action(addingDevice?"Fechar busca":"Adicionar dispositivo",true,()->{addingDevice=!addingDevice;if(addingDevice)withLan(()->{startNearby();scanNearby();});refreshKeepScroll();}));}}
+        content.addView(action(updateText("‹ Voltar aos ajustes","‹ Back to settings"),false,()->openSettingsSection(MobileSettingsIndex.Section.SYNC)));spacer(content,12);
+        readPairing();boolean paired=pairedComputer(),enabled=prefs.getBoolean("auto_sync",false);
+        boolean usable=storageOk&&!localMaintenance&&!SNAPSHOT_BUSY.get();
+        LinearLayout overview=card();
+        overview.addView(text(updateText("Status da conexão","Connection status"),13,palette.muted,true));
+        pairStatusText=text(overviewLink().title(isEnglishUi()),21,palette.text,true);overview.addView(pairStatusText);spacer(overview,10);
+        syncLastText=text("",13,palette.muted,false);overview.addView(syncLastText);
+        if(enabled&&!lanAllowed())syncAction(overview,updateText("Permitir rede local","Allow local network"),true,usable,()->withLan(()->{startNearby();kickSync();refreshKeepScroll();}));
+        addCard(overview);
+
+        LinearLayout pc=card();
+        LinearLayout deviceRow=new LinearLayout(this);deviceRow.setGravity(Gravity.CENTER_VERTICAL);
+        deviceRow.addView(icon(resourceId("drawable","ff_sync"),28,palette.accent));
+        LinearLayout words=column();words.setPadding(dp(12),0,0,0);
+        words.addView(text(paired?updateText("Meu computador","My computer"):updateText("Computador não vinculado","No linked computer"),18,palette.text,true));
+        words.addView(text(paired?updateText("Vínculo autorizado","Authorized pairing"):updateText("O pareamento é opcional.","Pairing is optional."),13,palette.muted,false));
+        deviceRow.addView(words,new LinearLayout.LayoutParams(0,-2,1));pc.addView(deviceRow);spacer(pc,12);
+        android.widget.Switch toggle=new android.widget.Switch(this);toggle.setText(updateText("Sincronização automática","Automatic sync"));toggle.setTextColor(palette.text);toggle.setChecked(enabled);
+        toggle.setEnabled(usable&&!pairReadError&&(paired||!PAIR_BUSY.get()));
+        toggle.setOnCheckedChangeListener((v,on)->{if(PAIR_BUSY.get()&&!paired){refreshKeepScroll();return;}setSyncEnabled(on);});pc.addView(toggle);
+        spacer(pc,6);pc.addView(text(enabled?updateText("O app tenta conectar pela rede local.","The app attempts to connect over the local network."):updateText("Os dados continuam disponíveis neste celular.","Your data remains available on this phone."),13,palette.muted,false));
+        if(paired){
+            boolean choice=storageOk&&database.needsPairChoice(pairState.desktop.toString());
+            syncAction(pc,choice?updateText("Escolher como sincronizar","Choose how to sync"):enabled?updateText("Sincronizar agora","Sync now"):updateText("Retomar sincronização","Resume sync"),true,usable,this::syncNow);
+            syncAction(pc,updateText("Gerenciar computador","Manage computer"),false,usable,()->new AlertDialog.Builder(this)
+                .setTitle(updateText("Meu computador","My computer")).setItems(new String[]{updateText("Baixar cópia completa do PC","Download full PC snapshot"),updateText("Esquecer computador","Forget computer")},(dialog,which)->{if(which==0)withLan(this::confirmSnapshot);else forgetPairing();}).setNegativeButton(tr("Cancelar"),null).show());
+        }else if(pairReadError){
+            syncAction(pc,updateText("Remover vínculo inválido","Remove invalid pairing"),false,usable&&!PAIR_BUSY.get(),this::forgetPairing);
+        }else if(enabled){
+            syncAction(pc,addingDevice?updateText("Fechar busca","Close discovery"):updateText("Adicionar dispositivo","Add device"),true,usable&&!PAIR_BUSY.get(),()->{addingDevice=!addingDevice;if(addingDevice)withLan(()->{startNearby();scanNearby();});refreshKeepScroll();});
+        }else {spacer(pc,6);pc.addView(text(updateText("Ative a sincronização para adicionar um computador.","Enable sync to add a computer."),13,palette.muted,false));}
         addCard(pc);
-        if(enabled&&addingDevice&&!paired){LinearLayout nearby=card();nearby.addView(text(tr(nearbyScanning?"Procurando aparelhos…":"Computadores próximos"),17,palette.text,true));for(var peer:nearbyPeers){spacer(nearby,10);nearby.addView(text(peer.name,16,palette.text,true));nearby.addView(action(tr("Conectar"),true,()->withLan(()->connectNearby(peer))));}if(nearbyPeers.isEmpty()&&!nearbyScanning)nearby.addView(text(tr("Nenhum computador encontrado."),13,palette.muted,false));spacer(nearby,8);nearby.addView(action(tr("Buscar novamente"),false,()->withLan(this::scanNearby)));spacer(nearby,8);nearby.addView(action(tr("Escanear QR Code"),false,this::scanPairing));spacer(nearby,8);nearby.addView(action(tr("Inserir convite"),false,this::manualPairing));addCard(nearby);}
-        if(!pairMessage.isEmpty()&&!paired&&enabled)content.addView(text(pairMessage,13,palette.muted,false));
-        if(storageOk&&database.pendingReset()!=null)resetSettings();
-        if(storageOk){long real=database.realConflictCount();if(real>0){content.addView(action(showConflicts?"Ocultar conflitos":real+" conflitos para revisar",false,()->{showConflicts=!showConflicts;conflictOffset=0;refreshKeepScroll();}));if(showConflicts)conflictList();}else showConflicts=false;}
-        LinearLayout technical=card();technical.addView(action(syncDetailsExpanded?"Ocultar detalhes técnicos":"Detalhes técnicos",false,()->{syncDetailsExpanded=!syncDetailsExpanded;refreshKeepScroll();}));syncStatusText=null;
-        if(syncDetailsExpanded){spacer(technical,8);technical.addView(text("ID: "+deviceId,12,palette.muted,false));if(pairState!=null)technical.addView(text("PC: "+pairState.desktop+"\nEndereço: "+pairState.host+":"+pairState.port,12,palette.muted,false));if(storageOk){technical.addView(text(database.syncBreakdown(),12,palette.muted,false));technical.addView(text("Notificações protegidas: "+database.protectedNotifications(),12,palette.muted,false));}technical.addView(text("Diferença de relógio: "+MobileTime.offset(this)+" ms",12,palette.muted,false));syncStatusText=text(syncMessage,13,palette.muted,false);technical.addView(syncStatusText);}addCard(technical);
+
+        if(enabled&&addingDevice&&!paired&&!pairReadError){
+            LinearLayout nearby=card();nearby.addView(text(nearbyScanning?updateText("Procurando aparelhos…","Searching for devices…"):updateText("Computadores próximos","Nearby computers"),17,palette.text,true));
+            spacer(nearby,6);nearby.addView(text(updateText("Abra o FocusFlow Desktop na mesma rede.","Open FocusFlow Desktop on the same network."),13,palette.muted,false));
+            for(var peer:nearbyPeers){spacer(nearby,10);nearby.addView(text(peer.name,16,palette.text,true));syncAction(nearby,tr("Conectar"),true,usable&&!PAIR_BUSY.get(),()->withLan(()->connectNearby(peer)));}
+            if(nearbyPeers.isEmpty()&&!nearbyScanning){spacer(nearby,8);nearby.addView(text(updateText("Nenhum computador encontrado. Você também pode usar um QR Code ou convite.","No computers found. You can also use a QR code or invitation."),13,palette.muted,false));}
+            syncAction(nearby,updateText("Buscar novamente","Search again"),false,usable&&!nearbyScanning&&!PAIR_BUSY.get(),()->withLan(this::scanNearby));
+            syncAction(nearby,updateText("Escanear QR Code","Scan QR code"),false,usable&&!PAIR_BUSY.get(),this::scanPairing);
+            syncAction(nearby,updateText("Inserir convite","Enter invitation"),false,usable&&!PAIR_BUSY.get(),this::manualPairing);
+            addCard(nearby);
+        }
+        if(!pairMessage.isEmpty()&&!paired&&enabled){content.addView(text(pairMessage,13,palette.muted,false));spacer(content,10);}
+
+        LinearLayout data=card();data.addView(text(updateText("Estado dos dados","Data status"),17,palette.text,true));spacer(data,6);
+        syncDataText=text("",19,palette.text,true);data.addView(syncDataText);spacer(data,6);
+        syncPendingText=text("",13,palette.muted,false);data.addView(syncPendingText);
+        if(storageOk){
+            var replacement=database.pendingReset();
+            if(replacement!=null)syncAction(data,updateText("Revisar nova cópia do PC","Review new PC snapshot"),true,usable,()->{var current=database.pendingReset();if(current!=null)confirmReset(current);else refreshKeepScroll();});
+            long real=database.realConflictCount();
+            if(real>0)syncAction(data,showConflicts?updateText("Ocultar conflitos","Hide conflicts"):updateText("Revisar conflitos","Review conflicts")+" ("+real+")",false,usable,()->{showConflicts=!showConflicts;conflictOffset=0;refreshKeepScroll();});
+            else showConflicts=false;
+        }
+        addCard(data);if(showConflicts&&storageOk)conflictList();
+        updateSyncOverview();
+        LinearLayout technical=card();technical.addView(action(syncDetailsExpanded?updateText("Ocultar detalhes técnicos","Hide technical details"):updateText("Detalhes técnicos","Technical details"),false,()->{syncDetailsExpanded=!syncDetailsExpanded;refreshKeepScroll();}));
+        if(syncDetailsExpanded){
+            spacer(technical,8);technical.addView(text("ID: "+deviceId,12,palette.muted,false));
+            if(pairState!=null)technical.addView(text("PC: "+pairState.desktop+"\n"+updateText("Endereço: ","Address: ")+pairState.host+":"+pairState.port,12,palette.muted,false));
+            if(storageOk){technical.addView(text(database.syncBreakdown(),12,palette.muted,false));technical.addView(text(updateText("Notificações protegidas: ","Protected notifications: ")+database.protectedNotifications(),12,palette.muted,false));}
+            technical.addView(text(updateText("Diferença de relógio: ","Clock offset: ")+MobileTime.offset(this)+" ms",12,palette.muted,false));
+            syncStatusText=text(syncMessage,13,palette.muted,false);technical.addView(syncStatusText);
+        }
+        addCard(technical);
     }
 
     private void section(String name){TextView v=text(name,18,palette.text,true);v.setPadding(0,dp(2),0,dp(12));content.addView(v);}
     private void infoCard(String title,String detail,int iconId,String button,Runnable click){LinearLayout c=card();LinearLayout r=new LinearLayout(this);r.setGravity(Gravity.CENTER_VERTICAL);r.addView(icon(iconId,22,palette.accent));TextView titleView=text(title,17,palette.text,true);titleView.setPadding(dp(10),0,0,0);r.addView(titleView,new LinearLayout.LayoutParams(0,-2,1));c.addView(r);spacer(c,8);c.addView(text(detail,14,palette.muted,false));if(button!=null&&click!=null){spacer(c,12);c.addView(action(button,false,click));}addCard(c);}
     private LinearLayout column(){LinearLayout v=new LinearLayout(this);v.setOrientation(LinearLayout.VERTICAL);return v;}
-    private LinearLayout card(){LinearLayout v=column();v.setPadding(dp(16),dp(16),dp(16),dp(16));v.setBackground(shape(palette.panel,16,palette.border));return v;}
-    private void addCard(View v){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.bottomMargin=dp(14);content.addView(v,p);}
+    private LinearLayout card(){if(ui!=null&&MobileDesign.modernScreen(page))return ui.surface();LinearLayout v=column();v.setPadding(dp(16),dp(16),dp(16),dp(16));v.setBackground(shape(palette.panel,16,palette.border));return v;}
+    private void addCard(View v){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.bottomMargin=dp(MobileDesign.modernScreen(page)?MobileDesign.GAP_LG:14);content.addView(v,p);}
     private void spacer(LinearLayout parent,int height){parent.addView(new View(this),new LinearLayout.LayoutParams(1,dp(height)));}
     private TextView text(String s,int size,int color,boolean bold){TextView v=new TextView(this);v.setText(s);v.setTextSize(size);v.setTextColor(color);v.setTypeface(Typeface.create(bold?"sans-serif-medium":"sans-serif",bold?Typeface.BOLD:Typeface.NORMAL));v.setLineSpacing(dp(2),1f);return v;}
+    private void addMetricTop(LinearLayout card,int glyph,int color,String value,int size){
+        LinearLayout line=new LinearLayout(this);line.setOrientation(LinearLayout.HORIZONTAL);line.setGravity(Gravity.CENTER_VERTICAL);
+        line.addView(icon(glyph,22,color));
+        LinearLayout.LayoutParams valueParams=new LinearLayout.LayoutParams(0,-2,1);valueParams.setMarginStart(dp(8));
+        line.addView(metricValue(value,size),valueParams);
+        card.addView(line,new LinearLayout.LayoutParams(-1,-2));
+    }
+    private TextView metricValue(String value,int size){
+        MobileMetricValue v=new MobileMetricValue(this,size);
+        v.setText(value);v.setTextColor(palette.text);v.setTypeface(Typeface.create("sans-serif-medium",Typeface.BOLD));v.setLineSpacing(dp(2),1f);
+        return v;
+    }
     private void choice(LinearLayout row,String title,boolean selected,Runnable click){TextView v=action((selected?"✓  ":"")+title,false,click);v.setBackground(ripple(selected?palette.selected:palette.bg,12,selected?palette.accent:palette.border));v.setTextColor(selected?palette.accent:palette.text);v.setSelected(selected);v.setContentDescription(title+(selected?", selecionado":""));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);if(row.getChildCount()>0)lp.setMarginStart(dp(8));row.addView(v,lp);}
-    private TextView action(String title,boolean primary,Runnable click){TextView v=text(title,14,primary?palette.onAccent:palette.text,true);v.setGravity(Gravity.CENTER);v.setMinimumHeight(dp(48));v.setPadding(dp(9),dp(10),dp(9),dp(10));v.setBackground(ripple(primary?palette.accent:palette.bar,12,primary?0:palette.border));v.setFocusable(true);v.setOnClickListener(w->click.run());return v;}
+    private TextView action(String title,boolean primary,Runnable click){if(ui!=null&&MobileDesign.modernScreen(page))return ui.button(title,primary,click);TextView v=text(title,14,primary?palette.onAccent:palette.text,true);v.setGravity(Gravity.CENTER);v.setMinimumHeight(dp(48));v.setPadding(dp(9),dp(10),dp(9),dp(10));v.setBackground(ripple(primary?palette.accent:palette.bar,12,primary?0:palette.border));v.setFocusable(true);v.setOnClickListener(w->click.run());return v;}
     private ImageView icon(int id,int size,int color){ImageView v=new ImageView(this);v.setImageResource(id);v.setImageTintList(ColorStateList.valueOf(color));v.setLayoutParams(new LinearLayout.LayoutParams(dp(size),dp(size)));v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);return v;}
     private GradientDrawable shape(int color,int radius,int border){GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(dp(radius));if(border!=0)g.setStroke(dp(1),border);return g;}
     private RippleDrawable ripple(int color,int radius,int border){return new RippleDrawable(ColorStateList.valueOf(0x337F7F7F),shape(color,radius,border),shape(Color.WHITE,radius,0));}

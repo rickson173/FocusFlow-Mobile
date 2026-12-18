@@ -28,13 +28,14 @@ public final class ReleaseSupportSelfTest {
         assert ReleaseSupport.expectedAsset(tag,true).equals("FocusFlow-Mobile-1.0.2.apk");
         String mobileRepo="rickson173/FocusFlow-Mobile",apk="FocusFlow-Mobile-1.0.2.apk";
         String apkUrl="https://github.com/"+mobileRepo+"/releases/download/"+tag+"/"+apk;
-        assert ReleaseSupport.evaluate("1.0.1",tag,false,false,"",Map.of(apk,apkUrl),mobileRepo,true).status==ReleaseSupport.Status.AVAILABLE;
+        assert ReleaseSupport.evaluate("1.0.1",tag,false,false,"",Map.of(apk,apkUrl),mobileRepo,true).status==ReleaseSupport.Status.NO_ASSET;
         assert ReleaseSupport.evaluate("1.0.1",tag,false,false,"",Map.of(name,valid),mobileRepo,true).status==ReleaseSupport.Status.NO_ASSET;
         assert ReleaseSupport.evaluate("1.0.1",tag,false,false,"x".repeat(2000),Map.of(name,valid),repo,false).notes.length()==1501;
         String sum="https://github.com/"+mobileRepo+"/releases/download/"+tag+"/SHA256SUMS.txt";
+        assert ReleaseSupport.evaluate("1.0.1",tag,false,false,"",Map.of(apk,apkUrl,"SHA256SUMS.txt",sum),mobileRepo,true).status==ReleaseSupport.Status.AVAILABLE;
         assert sum.equals(ReleaseSupport.evaluate("1.0.1",tag,false,false,"",Map.of(apk,apkUrl,"SHA256SUMS.txt",sum),mobileRepo,true).checksums);
-        assert ReleaseSupport.evaluate("1.0.1",tag,false,false,"",Map.of(apk,apkUrl,"SHA256SUMS.txt",sum.replace("github.com","evil.example")),mobileRepo,true).checksums==null;
+        assert ReleaseSupport.evaluate("1.0.1",tag,false,false,"",Map.of(apk,apkUrl,"SHA256SUMS.txt",sum.replace("github.com","evil.example")),mobileRepo,true).status==ReleaseSupport.Status.NO_ASSET;
         assert ReleaseSupport.evaluate("1.0.1",tag,false,false,"",Map.of(apk,apkUrl),mobileRepo,true).checksums==null;
-        System.out.println("ReleaseSupport: 25 assertions OK");
+        System.out.println("ReleaseSupport: 26 assertions OK");
     }
 }

@@ -87,15 +87,11 @@ jobs:
         run: |
           set -euo pipefail
           bash ./gradlew :app:testDebugUnitTest --no-daemon --console=plain
-      - name: Run update-manager regression assertions
+      - name: Run all portable Java regression programs
         shell: bash
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/release-selftest"
-          mkdir -p "$out"
-          pkg=io/github/dcckaue/focusflow/mobile
-          javac --release 11 -encoding UTF-8 -d "$out" "app/src/main/java/$pkg/ReleaseSupport.java" "app/src/test/java/$pkg/ReleaseSupportSelfTest.java"
-          java -ea -cp "$out" io.github.dcckaue.focusflow.mobile.ReleaseSupportSelfTest
+          java docs/FocusFlowSelfTests.java
       - name: Build and verify signed release APK
         shell: bash
         env:
@@ -120,14 +116,18 @@ jobs:
           test -x "$signer"
           certs=$("$signer" verify --verbose --print-certs "$apk")
           printf '%s\n' "$certs"
+          pinned=$(sed -nE 's/^[[:space:]]*private static final String CERT="([0-9a-f]{64})";[[:space:]]*$/\1/p' app/src/main/java/io/github/dcckaue/focusflow/mobile/ApkUpdates.java)
+          [[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || { echo 'Cannot read the in-app certificate pin'; exit 1; }
           if [[ -n "$EXPECTED_CERT" ]]; then
             expected=$(printf '%s' "$EXPECTED_CERT" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
-            actual=$(printf '%s\n' "$certs" | sed -nE 's/^[[:space:]]*(Signer #1|V[0-9]+(\.[0-9]+)? Signer)[: ]+certificate SHA-256 digest:[[:space:]]*([0-9A-Fa-f:]+)[[:space:]]*$/\3/p' | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)
-            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid ANDROID_CERT_SHA256'; exit 1; }
-            [[ "$actual" =~ ^[0-9a-f]{64}$ ]] || { echo 'Cannot extract a unique signing certificate digest'; exit 1; }
-            [[ "$actual" == "$expected" ]] || { echo 'Signing certificate mismatch'; exit 1; }
-            echo 'Signing certificate matches expected SHA-256'
+            [[ "$expected" == "$pinned" ]] || { echo 'Repository certificate does not match in-app pin'; exit 1; }
           fi
+          expected="$pinned"
+          actual=$(printf '%s\n' "$certs" | sed -nE 's/^[[:space:]]*(Signer #[0-9]+|V[0-9]+(\.[0-9]+)? Signer)[: ]+certificate SHA-256 digest:[[:space:]]*([0-9A-Fa-f:]+)[[:space:]]*$/\3/p' | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid ANDROID_CERT_SHA256'; exit 1; }
+          [[ "$actual" =~ ^[0-9a-f]{64}$ ]] || { echo 'Cannot extract a unique signing certificate digest'; exit 1; }
+          [[ "$actual" == "$expected" ]] || { echo 'Signing certificate mismatch'; exit 1; }
+          echo 'Signing certificate matches in-app pin'
           aapt="$(dirname "$signer")/aapt"
           info=$("$aapt" dump badging "$apk")
           printf '%s\n' "$info" | grep -F "package: name='io.github.rickson173.focusflow.mobile'" | grep -F "versionCode='$VERSION_CODE'" | grep -F "versionName='$VERSION'"

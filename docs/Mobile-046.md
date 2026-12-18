@@ -1,0 +1,6 @@
+# Mobile BUILD 046 — Local category management
+- Planning > Categories: search, create, rename, edit color and artwork from the existing 200-icon collection; live preview. Color palette and custom hex field.
+- New categories have stable Desktop-compatible cat-UUID IDs. Defaults retain IDs; unknown synchronized IDs can receive local display metadata without changing IDs. Category selectors include local entries even before tasks use them.
+- Local catalog persisted atomically in internal Android files/categories-local.properties using Desktop-compatible schema 1 (redirects=0). Malformed catalogs are preserved and read-only. No SQLite/event/wire changes.
+- Delete unused custom categories only; linked/default entries are protected until redirect synchronization is implemented. No task, goal or session is deleted.
+- IMPORTANT: metadata remains local, not in current FocusFlow export/reset or sync. Edits on the PC can still lose unknown category assignments; avoid editing tasks in newly created categories on the PC until coordinated synchronization is implemented. No release version/signing changes. Pure Java catalog and planning regression tests passed; Java syntax verified. Android build and visual testing pending.
