@@ -66,6 +66,32 @@ public final class MobileHistoryBrowserSelfTest {
         p=all(rows,"",null,null,-5,0);check(p.page==0&&p.size==20&&p.pages==2);
         p=all(rows,"nothing",null,null,2,100);check(p.page==0&&p.pages==1&&p.pageEntries().isEmpty()&&p.average()==0);
         check(all(rows,"",null,null,0,50).pageEntries().size()==29);
+        // Reassemble paginated timeline groups. Day totals must reflect all filtered sessions,
+        // not only the entries visible on the current page.
+        p=all(rows,"",null,null,0,10);
+        List<MobileHistoryBrowser.Entry> rebuilt=new ArrayList<>();
+        for(int page=0;page<p.pages;page++){
+            List<MobileHistoryBrowser.DayGroup> groups=p.pageDays(page);
+            int visible=0;LocalDate previous=null;
+            for(MobileHistoryBrowser.DayGroup group:groups){
+                check(previous==null||previous.isAfter(group.day));previous=group.day;
+                check(group.total==p.daily.get(group.day));
+                check(group.partial()==(group.visible.size()<group.total.count));
+                check(group.visible.stream().allMatch(e->e.day.equals(group.day)));
+                visible+=group.visible.size();rebuilt.addAll(group.visible);
+            }
+            check(visible==Math.min(p.size,p.entries.size()-page*p.size));
+        }
+        check(rebuilt.equals(p.entries));
+        check(p.pageDays(0).size()==1&&p.pageDays(0).get(0).partial());
+        check(p.pageDays(2).size()==3&&p.pageDays(2).get(0).visible.size()==7&&p.pageDays(2).get(0).total.count==27);
+        check(p.pageDays(-10).get(0).visible.equals(p.pageDays(0).get(0).visible));
+        check(p.pageDays(100).get(0).visible.equals(p.pageDays(2).get(0).visible));
+        check(all(rows,"nothing",null,null,2,100).pageDays(0).isEmpty());
+        MobileHistoryBrowser filtered=all(rows,"codigo",g.id,"Antiga",0,20);
+        check(filtered.pageDays(0).size()==1&&!filtered.pageDays(0).get(0).partial()&&filtered.pageDays(0).get(0).total.minutes==50);
+        try{p.pageDays(0).clear();throw new AssertionError("Mutable groups");}catch(UnsupportedOperationException expected){n++;}
+        try{p.pageDays(0).get(0).visible.clear();throw new AssertionError("Mutable entries");}catch(UnsupportedOperationException expected){n++;}
         System.out.println("MobileHistoryBrowser: "+n+" checks OK");
     }
 }

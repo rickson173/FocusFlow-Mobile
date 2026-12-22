@@ -29,8 +29,8 @@ final class MobileDashboardSnapshot {
         completed.removeIf(e->MobileHistory.date(e,zone).isAfter(stats.today));
         sessions=Collections.unmodifiableList(completed);
         long min=0,count=0;int days=0;
-        for(int i=0;i<7;i++){min+=stats.dailyMinutes[i];count+=stats.dailyCount[i];if(stats.dailyCount[i]>0)days++;}
-        weekMinutes=min;weekSessions=count;weekActiveDays=days;
+        for(int i=0;i<7;i++){min+=stats.dailyMillis[i];count+=stats.dailySessions[i];if(stats.dailySessions[i]>0)days++;}
+        weekMinutes=min/60000;weekSessions=count;weekActiveDays=days;
     }
     static <T> List<T> preview(List<T> list,int max){return list.subList(0,Math.min(Math.max(max,0),list.size()));}
 }

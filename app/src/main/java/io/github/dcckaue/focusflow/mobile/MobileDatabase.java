@@ -33,12 +33,33 @@ final class MobileDatabase extends SQLiteOpenHelper {
         UUID.fromString(id);if(MobileFocus.TYPE.equals(type))throw new IllegalArgumentException("Use o cronômetro");
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{MobileData.Entity result=writeInside(db,type,id,expectedVersion,fields,Instant.now(),null,null);db.setTransactionSuccessful();return result;}finally{db.endTransaction();}
     }
+    MobileFreeFocus freeFocus(){return MobileFreeFocus.from(meta(getReadableDatabase(),MobileFreeFocus.KEY));}
+    void freeStart(MobileFreeFocus f){
+        SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
+            if(pendingReset(db)!=null||freeFocus()!=null||hasCountdown(db))throw new IllegalStateException("Timer already active");
+            meta(db,MobileFreeFocus.KEY,f.encode());db.setTransactionSuccessful();
+        }finally{db.endTransaction();}
+    }
+    private boolean hasCountdown(SQLiteDatabase db){MobileData.Entity h=head(db,MobileFocus.TYPE,MobileFocus.ID);return h!=null&&!h.deleted();}
+    void freeToggle(String id,Instant now){SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
+        MobileFreeFocus f=freeFocus();if(f==null||!f.id.equals(id)||(!f.running&&hasCountdown(db)))throw new IllegalStateException("Timer changed");
+        meta(db,MobileFreeFocus.KEY,f.toggle(now).encode());db.setTransactionSuccessful();
+    }finally{db.endTransaction();}}
+    MobileFreeFocus freePauseForCountdown(Instant now){SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
+        MobileFreeFocus f=freeFocus();if(f!=null&&f.running&&hasCountdown(db)){f=f.toggle(now);meta(db,MobileFreeFocus.KEY,f.encode());}
+        db.setTransactionSuccessful();return f;
+    }finally{db.endTransaction();}}
+    void freeEnd(String id,Instant now,boolean save){SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
+        MobileFreeFocus f=freeFocus();if(f==null||!f.id.equals(id))throw new IllegalStateException("Timer changed");
+        if(save)writeInside(db,MobileData.SESSION,f.id,0,f.history(now),now,null,null);
+        db.delete("meta","key=?",new String[]{MobileFreeFocus.KEY});db.setTransactionSuccessful();
+    }finally{db.endTransaction();}}
     boolean focusFinished(){SQLiteDatabase db=getReadableDatabase();MobileData.Entity h=head(db,MobileFocus.TYPE,MobileFocus.ID);if(h==null)return false;MobileSyncWire.Event event=find(db,"sync_events",h.eventId);return event!=null&&"FINISH".equals(event.action);}
     MobileData.Entity focusHead(){return head(getReadableDatabase(),MobileFocus.TYPE,MobileFocus.ID);}
     MobileData.Entity focusChange(long version,MobileFocus next,Instant now){
         SQLiteDatabase db=getWritableDatabase();db.beginTransaction();try{
             MobileData.Entity old=head(db,MobileFocus.TYPE,MobileFocus.ID);checkVersion(old,version);
-            MobileFocus before=old==null||old.deleted()?null:MobileFocus.from(old.fields);
+            MobileFocus before=old==null||old.deleted()?null:MobileFocus.from(old.fields);if(before==null&&freeFocus()!=null)throw new IllegalStateException("Finish free session first");
             String action=MobileFocus.action(before,next);if(!next.observed.equals(now))throw new IllegalArgumentException("Horário divergente");
             MobileData.Entity result=writeInside(db,MobileFocus.TYPE,MobileFocus.ID,version,next.fields(),now,action,null);db.setTransactionSuccessful();return result;
         }finally{db.endTransaction();}

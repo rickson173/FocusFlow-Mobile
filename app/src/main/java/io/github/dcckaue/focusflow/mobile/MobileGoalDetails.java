@@ -25,10 +25,10 @@ final class MobileGoalDetails {
         tasks=Collections.unmodifiableList(linked);doneTasks=done;
         List<MobileData.Entity> history=new ArrayList<>();long minutes=0;
         for(MobileData.Entity e:allSessions)if(!e.deleted()&&MobileData.SESSION.equals(e.type)&&goal.id.equals(e.field("goal"))&&!MobileHistory.date(e,zone).isAfter(today)){
-            history.add(e);minutes+=Long.parseLong(e.field("minutes"));
+            history.add(e);minutes+=MobileFreeFocus.millis(e);
         }
         history.sort(Comparator.comparing((MobileData.Entity e)->Instant.parse(e.field("end"))).reversed().thenComparing(e->e.id));
-        sessions=Collections.unmodifiableList(history);totalMinutes=minutes;
+        sessions=Collections.unmodifiableList(history);totalMinutes=minutes/60000;
         List<Revision> parsed=new ArrayList<>();
         for(String raw:goal.field("revisions").split(";")){String[] a=raw.split(",");parsed.add(new Revision(LocalDate.parse(a[0]),Integer.parseInt(a[1]),a[2]));}
         parsed.sort(Comparator.comparing((Revision r)->r.from).reversed());revisions=Collections.unmodifiableList(parsed);

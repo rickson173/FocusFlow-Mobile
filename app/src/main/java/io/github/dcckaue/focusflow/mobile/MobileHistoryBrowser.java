@@ -35,6 +35,16 @@ final class MobileHistoryBrowser {
         final String category;
         Entry(MobileData.Entity session,LocalDate day,String category){this.session=session;this.day=day;this.category=category;}
     }
+    /** A visible group in one page, with totals for the complete filtered day. */
+    static final class DayGroup {
+        final LocalDate day;
+        final MobileHistory.Total total;
+        final List<Entry> visible;
+        DayGroup(LocalDate day,MobileHistory.Total total,List<Entry> visible){
+            this.day=day;this.total=total;this.visible=Collections.unmodifiableList(new ArrayList<>(visible));
+        }
+        boolean partial(){return visible.size()<total.count;}
+    }
     final Window window;
     final List<Entry> entries;
     final List<MobileData.Entity> all;
@@ -71,5 +81,14 @@ final class MobileHistoryBrowser {
         return cat==null||cat.isEmpty()?MobileCategories.NONE:cat;
     }
     long average(){return total.count==0?0:Math.round((double)total.minutes/total.count);}
+    List<DayGroup> pageDays(int requestedPage){
+        int index=Math.max(0,Math.min(requestedPage,pages-1));
+        int start=index*size,end=(int)Math.min(entries.size(),(long)start+size);
+        Map<LocalDate,List<Entry>> groups=new LinkedHashMap<>();
+        for(Entry entry:entries.subList(start,end))groups.computeIfAbsent(entry.day,k->new ArrayList<>()).add(entry);
+        List<DayGroup> result=new ArrayList<>();
+        for(Map.Entry<LocalDate,List<Entry>> group:groups.entrySet())result.add(new DayGroup(group.getKey(),daily.get(group.getKey()),group.getValue()));
+        return Collections.unmodifiableList(result);
+    }
     List<Entry> pageEntries(){return entries.subList(first,last);}
 }

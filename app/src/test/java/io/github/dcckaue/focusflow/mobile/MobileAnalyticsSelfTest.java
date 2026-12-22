@@ -70,6 +70,24 @@ public final class MobileAnalyticsSelfTest {
         check(MobileAnalytics.compactPoints(Collections.emptyList(),7).isEmpty());
         MobileAnalytics empty=new MobileAnalytics(Collections.emptyList(),MobileHistory.Period.DAY,today,today,zone);
         check(empty.total.minutes==0&&empty.previous.minutes==0&&empty.chart.size()==1&&empty.groups.isEmpty()&&empty.compliance.periods==0);
+        MobileAnalytics.Change gain=new MobileAnalytics.Change(150,100);
+        check(gain.delta==50&&gain.percent==50);
+        MobileAnalytics.Change loss=new MobileAnalytics.Change(50,100);
+        check(loss.delta==-50&&loss.percent==-50);
+        MobileAnalytics.Change nothing=new MobileAnalytics.Change(0,0);
+        check(nothing.delta==0&&nothing.percent==null);
+        MobileAnalytics.Change firstFocus=new MobileAnalytics.Change(50,0);
+        check(firstFocus.delta==50&&firstFocus.percent==null);
+        MobileAnalytics.Change stopped=new MobileAnalytics.Change(0,50);
+        check(stopped.delta==-50&&stopped.percent==-100);
+        MobileAnalytics.Change unchanged=new MobileAnalytics.Change(50,50);
+        check(unchanged.delta==0&&unchanged.percent==0);
+        check(MobileAnalytics.sharePercent(0,0)==0&&MobileAnalytics.sharePercent(50,100)==50);
+        check(MobileAnalytics.sharePercent(1,3)==33&&MobileAnalytics.sharePercent(2,3)==67);
+        check(MobileAnalytics.sharePercent(a.groups.get(0).minutes,a.total.minutes)==52);
+        // Visible preview and detailed groups share the same read-only totals.
+        check(a.groups.stream().mapToLong(g->g.minutes).sum()==a.total.minutes);
+        check(a.groups.stream().mapToLong(g->g.count).sum()==a.total.count);
         System.out.println("MobileAnalytics: "+n+" checks OK");
     }
 }

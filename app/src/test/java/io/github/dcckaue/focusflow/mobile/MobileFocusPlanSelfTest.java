@@ -14,6 +14,12 @@ public final class MobileFocusPlanSelfTest {
         MobileData.Entity g=goal("Álgebra",false),g2=goal("Zen",false),archive=goal("Archived",true);
         MobileData.Entity a=task("Alpha",g.id,d,false),b=task("Beta",g.id,d.minusDays(1),false),c=task("Undated",g.id,null,false),done=task("Done",g.id,d,true),other=task("Other",g2.id,d,false),unlinked=task("Free","",d,false),archived=task("Archived",archive.id,d,false);
         List<MobileData.Entity> rows=new ArrayList<>(Arrays.asList(g2,g,archive,a,b,c,done,other,unlinked,archived,MobileDashboardSnapshotSelfTest.entity(MobileData.TASK,null)));
+        List<MobileData.Entity> selectable=MobileFocusPlan.selectableTasks(rows);
+        check(selectable.size()==5&&selectable.containsAll(Arrays.asList(a,b,c,other,unlinked)));
+        check(!selectable.contains(done)&&!selectable.contains(archived));
+        check(selectable.get(0)==b&&selectable.get(selectable.size()-1)==c);
+        for(MobileData.Entity available:selectable)check(MobileFocusPlan.forTask(rows,available.id).task==available);
+        check(MobileFocusPlan.selectableTasks(Collections.emptyList()).isEmpty());
         MobileFocusPlan p=new MobileFocusPlan(rows,g.id,a.id);
         check(p.valid()&&p.goal==g&&p.task==a);
         check(p.goals.equals(Arrays.asList(g,g2))&&p.tasks.equals(Arrays.asList(b,a,c)));

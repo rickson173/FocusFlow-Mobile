@@ -20,8 +20,19 @@ final class MobileAnalytics {
         }
         boolean canNext(LocalDate today){return nominalUntil.isBefore(today.plusDays(1));}
     }
+    /** Absolute variation and optional percentage; zero previous focus has no percentage baseline. */
+    static final class Change {
+        final long current,previous,delta;
+        final Long percent;
+        Change(long current,long previous){
+            this.current=current;this.previous=previous;delta=current-previous;
+            percent=previous==0?null:(delta<0?-1L:1L)*Math.round(100d*Math.abs(delta)/previous);
+        }
+    }
+    /** A group's fraction of the selected period's focus time, not of its session count. */
+    static long sharePercent(long minutes,long total){return total<=0?0:Math.round(100d*minutes/total);}
     static final class Group {
-        final String id,name,category;long minutes,count;
+        final String id,name,category;long minutes,count,millis;
         Group(String id,String name,String category){this.id=id;this.name=name;this.category=category;}
     }
     static final class Compliance {
@@ -29,7 +40,7 @@ final class MobileAnalytics {
         long percent(){return periods==0?0:Math.round(100.0*achieved/periods);}
     }
     static final class Point {
-        final LocalDate from,until;long minutes,count;
+        final LocalDate from,until;long minutes,count,millis;
         Point(LocalDate from,LocalDate until){this.from=from;this.until=until;}
     }
     final Range range;
@@ -60,7 +71,7 @@ final class MobileAnalytics {
         for(MobileData.Entity e:selected){
             String id=e.field("goal");MobileData.Entity goal=goals.get(id);
             Group g=map.computeIfAbsent(id,key->new Group(key,goal==null?e.field("goalName"):goal.field("name"),goal==null?MobileCategories.NONE:goal.field("category")));
-            g.count++;g.minutes+=Long.parseLong(e.field("minutes"));
+            if(!MobileFreeFocus.isFree(e))g.count++;g.millis+=MobileFreeFocus.millis(e);g.minutes=g.millis/60000;
         }
         List<Group> out=new ArrayList<>(map.values());out.sort(Comparator.comparingLong((Group g)->g.minutes).reversed().thenComparing(g->MobilePlanning.normalize(g.name)).thenComparing(g->g.id));return out;
     }
@@ -71,7 +82,7 @@ final class MobileAnalytics {
             LocalDate end=min(monthly?day.plusMonths(1):day.plusDays(1),range.until);Point point=new Point(day,end);out.add(point);
             for(LocalDate d=day;d.isBefore(end);d=d.plusDays(1))byDate.put(d,point);day=end;
         }
-        for(MobileData.Entity e:selected){Point p=byDate.get(MobileHistory.date(e,zone));if(p!=null){p.count++;p.minutes+=Long.parseLong(e.field("minutes"));}}
+        for(MobileData.Entity e:selected){Point p=byDate.get(MobileHistory.date(e,zone));if(p!=null){if(!MobileFreeFocus.isFree(e))p.count++;p.millis+=MobileFreeFocus.millis(e);p.minutes=p.millis/60000;}}
         return out;
     }
     /** Aggregate adjacent chart points to a readable maximum without losing totals or dates. */
@@ -83,7 +94,7 @@ final class MobileAnalytics {
         for(int i=0;i<points.size();i+=step){
             int end=Math.min(i+step,points.size());
             Point combined=new Point(points.get(i).from,points.get(end-1).until);
-            for(int j=i;j<end;j++){combined.minutes+=points.get(j).minutes;combined.count+=points.get(j).count;}
+            for(int j=i;j<end;j++){combined.millis+=points.get(j).millis==0?points.get(j).minutes*60000:points.get(j).millis;combined.minutes=combined.millis/60000;combined.count+=points.get(j).count;}
             out.add(combined);
         }
         return out;
@@ -92,7 +103,7 @@ final class MobileAnalytics {
     static Compliance compliance(List<MobileData.Entity> records,List<MobileData.Entity> sessions,LocalDate from,LocalDate until,ZoneId zone){
         Compliance result=new Compliance();if(!from.isBefore(until))return result;
         Map<String,Map<LocalDate,Integer>> counts=new HashMap<>();
-        for(MobileData.Entity e:sessions){LocalDate d=MobileHistory.date(e,zone);if(d.isBefore(from)||!d.isBefore(until)||e.field("goal").isEmpty())continue;
+        for(MobileData.Entity e:sessions){if(MobileFreeFocus.isFree(e))continue;LocalDate d=MobileHistory.date(e,zone);if(d.isBefore(from)||!d.isBefore(until)||e.field("goal").isEmpty())continue;
             counts.computeIfAbsent(e.field("goal"),id->new HashMap<>()).merge(d,1,Integer::sum);}
         for(MobileData.Entity goal:MobilePlanning.focusGoals(records)){
             TreeMap<LocalDate,MobileGoalDetails.Revision> revisions=new TreeMap<>();

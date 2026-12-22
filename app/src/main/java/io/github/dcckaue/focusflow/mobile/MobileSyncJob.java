@@ -76,7 +76,7 @@ final class MobileSyncJob {
                 for(InetSocketAddress candidate:candidates){if(generation()!=expectedGeneration)throw new java.io.IOException("Sincronização interrompida");try{connection=new MobileSyncWire.Channel(candidate,owner,state.desktop,state.pin,state.token);first=connection.pull(cursor);keep(connection,state,candidate,expectedGeneration);endpoint=candidate;break;}catch(Exception e){if(connection!=null){invalidate(connection);connection=null;}if(failure==null||e instanceof MobilePairing.Refused)failure=e;}}
             }
             if(generation()!=expectedGeneration){invalidate(connection);throw new java.io.IOException("Sincronização interrompida");}
-            if(endpoint==null)throw new IllegalStateException("Troca de dados indisponível: "+(failure==null?"PC não encontrado":describe(failure))+". No PC, feche o QR e ative Rede local.");
+            if(endpoint==null)throw new IllegalStateException("Troca de dados indisponível: "+(failure==null?"PC não encontrado":describe(failure))+". No PC, ative Rede local e confira o endereço em Sincronização.");
             MobileSyncWire.Channel channel=connection;try{
             requireGeneration(expectedGeneration);db.bindSync(state.desktop.toString());
             List<String> issues=new ArrayList<>();

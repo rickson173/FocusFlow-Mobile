@@ -1,0 +1,7 @@
+# FocusFlow Mobile — BUILD 087
+- Sincronização abre diretamente nos ajustes. Novo vínculo: Buscar computador ou Conectar por IP. A busca ativa a sincronização e solicita permissão de rede quando necessária. Sem QR, leitura de câmera ou convite manual.
+- O IP privado exibido no Desktop permite conexão mesmo sem descoberta UDP. A sessão TLS preliminar identifica o certificado, fixa seu hash para a solicitação e exige o mesmo código de confirmação nos dois aparelhos. Sem autorização, não há troca de registros.
+- Se o PC já está vinculado, Alterar endereço do PC autentica com a identidade e credencial existentes antes de gravar o novo endereço; falhas mantêm o vínculo. Retomar autorização ou esquecer apenas vínculo pendente continuam disponíveis.
+- Mantém escolha inicial de dados, backups, conflitos, sincronização automática e todos os registros. Sem mudanças no formato dos eventos ou protocolo de dados.
+- Atualizar junto com Desktop 173. Se o PC recusar vínculo novo porque o aparelho já foi autorizado anteriormente e a credencial do celular foi perdida, revogar apenas o dispositivo no Desktop e esquecer o vínculo local antes de repetir; não limpar dados.
+- Testes portáveis DirectPairClient, MobileSyncOverview (816), MobileUnifiedPlanning (21), MobileUnifiedProgress (13), MobileCompactSections (11) e MobileFreeFocus (14) passaram. Sintaxe Java verificada. Não foi possível testar TLS/rede real ou compilar APK nesta máquina.

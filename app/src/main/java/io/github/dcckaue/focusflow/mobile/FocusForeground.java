@@ -25,13 +25,13 @@ public final class FocusForeground extends Service {
     private final ExecutorService dbWorker=Executors.newSingleThreadExecutor(),netWorker=Executors.newSingleThreadExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean reading=new java.util.concurrent.atomic.AtomicBoolean();
     private volatile boolean closed;
-    private MobileFocus focus;
+    private MobileFocus focus;private MobileFreeFocus free;
     private String published="";
     private long publishedDeadline=Long.MIN_VALUE;
     private boolean notificationsEnabled;
     private volatile long nextSync;
     private long syncDelay=1500;
-    private final Runnable pulse=new Runnable(){public void run(){if(closed)return;refreshState();if(!visible&&focus!=null&&SystemClock.elapsedRealtime()>=nextSync)sync();handler.postDelayed(this,500);}};
+    private final Runnable pulse=new Runnable(){public void run(){if(closed)return;refreshState();if(!visible&&(focus!=null||free!=null)&&SystemClock.elapsedRealtime()>=nextSync)sync();handler.postDelayed(this,500);}};
     static void ensure(Context c){if(started)return;started=true;try{c.startForegroundService(new Intent(c,FocusForeground.class));}catch(RuntimeException ex){started=false;android.util.Log.w("FocusFlow","Temporizador externo indisponível",ex);}}
     @Override public void onCreate(){super.onCreate();started=true;NotificationManager nm=getSystemService(NotificationManager.class);NotificationChannel channel=new NotificationChannel(CHANNEL,MobileTimerAlerts.text(this,"Temporizador FocusFlow","FocusFlow timer"),NotificationManager.IMPORTANCE_LOW);channel.setSound(null,null);channel.enableVibration(false);nm.createNotificationChannel(channel);MobileTimerAlerts.channels(this);}
     @Override public int onStartCommand(Intent i,int flags,int startId){
@@ -77,6 +77,15 @@ public final class FocusForeground extends Service {
         int hint=resource("id","ff_timer_hint");if(layout.equals("ff_timer_notification_big")&&hint!=0){v.setTextColor(hint,p.muted);v.setTextViewText(hint,f!=null&&left==0?tr("Aguardando conclusão sincronizada","Waiting for synced completion"):f!=null&&!f.running()?tr("Sessão pausada · toque para abrir","Session paused · tap to open"):tr("Toque para abrir o FocusFlow","Tap to open FocusFlow"));}
         return v;
     }
+    private Notification freeNotification(MobileFreeFocus f){
+        long elapsed=f.elapsedAt(Instant.now());int small=resource("drawable","ff_timer_notification");
+        return new Notification.Builder(this,CHANNEL).setSmallIcon(small==0?android.R.drawable.ic_lock_idle_alarm:small)
+            .setContentTitle("FocusFlow · "+tr("Sessão livre","Free session"))
+            .setContentText(f.running?tr("Em andamento · toque para abrir","Running · tap to open"):tr("Pausada · ","Paused · ")+MobileFreeFocus.display(elapsed))
+            .setContentIntent(MobileTimerAlerts.tap(this)).setOngoing(true).setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE).setColor(timerPalette().accent)
+            .setShowWhen(f.running).setWhen(System.currentTimeMillis()-elapsed).setUsesChronometer(f.running).setChronometerCountDown(false).build();
+    }
     private Notification notification(MobileFocus f){long left=f==null?0:f.remainingAt(MobileTime.now(this));boolean running=f!=null&&f.running()&&left>0;String title="FocusFlow · "+stateLabel(f,left);
         String body=f==null?tr("Carregando cronômetro","Loading timer"):left==0?tr("Aguardando conclusão sincronizada","Waiting for synced completion"):MobileFocus.display(left)+tr(" restantes"," remaining");
         PendingIntent tap=MobileTimerAlerts.tap(this);
@@ -93,7 +102,7 @@ public final class FocusForeground extends Service {
     private void refreshState(){if(!reading.compareAndSet(false,true))return;try{dbWorker.execute(()->{try(MobileDatabase db=new MobileDatabase(this)){
             MobileData.Entity h=db.focusHead();MobileFocus f=h==null||h.deleted()?null:MobileFocus.from(h.fields);Instant now=MobileTime.now(this);
             if(!visible&&!MainActivity.externalTimerBlocked()&&f!=null&&f.running()&&f.remainingAt(now)==0&&db.mayFinishFocus(h.version)){try{db.focusEnd(h.version,true,now);prefs().edit().putBoolean("next_rest",!f.rest()).apply();MobileTimerAlerts.completed(this,f);changes.incrementAndGet();f=null;nextSync=0;}catch(RuntimeException ignored){/* version raced; reload next pulse */}}
-            final MobileFocus next=f;final String event=h==null?"":h.eventId;final long version=h==null?0:h.version;handler.post(()->{if(closed)return;focus=next;focusVersion=version;focusEvent=event;if(next==null){if(!visible&&prefs().getBoolean("auto_sync",false)&&MainActivity.PAIR_BUSY.get()){return;}if(!visible&&prefs().getBoolean("auto_sync",false)&&nextSync==0){sync();return;}stopSelf();return;}long left=next.remainingAt(MobileTime.now(this));long deadline=next.running()&&left>0?SystemClock.elapsedRealtime()+left:0;String key=event+":"+(left==0)+":"+timerStyle();NotificationManager nm=getSystemService(NotificationManager.class);boolean enabled=nm.areNotificationsEnabled();if(!key.equals(published)||Math.abs(deadline-publishedDeadline)>750||enabled!=notificationsEnabled){published=key;publishedDeadline=deadline;notificationsEnabled=enabled;try{nm.notify(ID,notification(next));}catch(SecurityException ignored){}}});
+            MobileFreeFocus local=db.freeFocus();if(f!=null&&local!=null&&local.running&&!MainActivity.externalTimerBlocked()){local=db.freePauseForCountdown(Instant.now());changes.incrementAndGet();}final MobileFreeFocus nextFree=local;final MobileFocus next=f;final String event=h==null?"":h.eventId;final long version=h==null?0:h.version;handler.post(()->{if(closed)return;focus=next;free=nextFree;focusVersion=version;focusEvent=event;if(next==null&&nextFree!=null){String key="free:"+nextFree.encode()+":"+timerStyle();if(!key.equals(published)){published=key;publishedDeadline=0;try{getSystemService(NotificationManager.class).notify(ID,freeNotification(nextFree));}catch(SecurityException ignored){}}return;}if(next==null){if(!visible&&prefs().getBoolean("auto_sync",false)&&MainActivity.PAIR_BUSY.get()){return;}if(!visible&&prefs().getBoolean("auto_sync",false)&&nextSync==0){sync();return;}stopSelf();return;}long left=next.remainingAt(MobileTime.now(this));long deadline=next.running()&&left>0?SystemClock.elapsedRealtime()+left:0;String key=event+":"+(left==0)+":"+timerStyle();NotificationManager nm=getSystemService(NotificationManager.class);boolean enabled=nm.areNotificationsEnabled();if(!key.equals(published)||Math.abs(deadline-publishedDeadline)>750||enabled!=notificationsEnabled){published=key;publishedDeadline=deadline;notificationsEnabled=enabled;try{nm.notify(ID,notification(next));}catch(SecurityException ignored){}}});
         }catch(RuntimeException ex){android.util.Log.w("FocusFlow","Não foi possível atualizar temporizador",ex);}finally{reading.set(false);}});}catch(RejectedExecutionException e){reading.set(false);}}
     private boolean lanAllowed(){return Build.VERSION.SDK_INT<37||getApplicationInfo().targetSdkVersion<37||checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK")==PackageManager.PERMISSION_GRANTED;}
     private void sync(){nextSync=SystemClock.elapsedRealtime()+syncDelay;if(!prefs().getBoolean("auto_sync",false)||!lanAllowed()||!MainActivity.PAIR_BUSY.compareAndSet(false,true))return;String owner=prefs().getString("device_id","");try{netWorker.execute(()->{boolean ok=false;try{MobileSyncJob.Result r=MobileSyncJob.run(getApplicationContext(),UUID.fromString(owner));ok=r.issue.isEmpty();}catch(Exception ignored){}finally{MainActivity.PAIR_BUSY.set(false);final boolean success=ok;handler.post(()->{syncDelay=MobileSyncRetry.next(syncDelay,success,250);nextSync=SystemClock.elapsedRealtime()+syncDelay;});}});}catch(RejectedExecutionException e){MainActivity.PAIR_BUSY.set(false);}}
